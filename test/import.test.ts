@@ -13,7 +13,7 @@ import { bytes, openMemory, type Compressor, type Entry, type Summary } from '..
 import type { Store } from '../src/core/store.ts';
 import type { Memory as CoreMemory } from '../src/core/memory.ts';
 import { localDay } from '../src/store.ts';
-import { withNotes, scanLocal, scanChatGPT, scanClaudeMemories, readConversation, timestamp, type Conversation, type ImportedEntry } from '../src/import/sources.ts';
+import { withNotes, scanLocal, scanChatGPT, scanClaudeMemories, scanAgy, readConversation, timestamp, type Conversation, type ImportedEntry } from '../src/import/sources.ts';
 import { prepareImport, runImport, pendingImport, discardImport, deduplicate } from '../src/import/job.ts';
 import { memoryDirectory } from '../src/profiles.ts';
 import { chronological, planImport, runImport as runCore } from '../src/core/import.ts';
@@ -310,6 +310,56 @@ test('Pi / OMP discovery skips sessions that ran under OptChat and the subagent 
     assert.ok(scan.conversations.every(c => c.date === '2026-01-02T12:05:00.000Z'), 'the start is the first message the user typed');
     assert.match(scan.note ?? '', /^1 session ran under OptChat/);
     assert.deepEqual(scan.warnings, []);
+  } finally { removeDir(root); }
+});
+
+test('Antigravity imports what the user typed and the replies that ended a turn, from the full log, and skips subagents by their parent link', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = temp(), at = (s: number) => `2026-11-21T09:00:0${s}Z`;
+  const varint = (n: number): number[] => n < 128 ? [n] : [(n & 0x7f) | 0x80, ...varint(n >> 7)];
+  const field = (n: number, value: string | Buffer) => { const b = Buffer.from(value); return Buffer.from([...varint(n << 3 | 2), ...varint(b.length), ...b]); };
+  const conversation = (id: string, steps: unknown[], meta: Buffer[]) => {
+    const logs = join(root, 'brain', id, '.system_generated/logs');
+    mkdirSync(logs, { recursive: true }); mkdirSync(join(root, 'conversations'), { recursive: true });
+    lines(join(logs, 'transcript_full.jsonl'), steps);
+    // The short log cuts long fields; reading it would lose text.
+    lines(join(logs, 'transcript.jsonl'), steps.map(s => ({ ...s as object, content: 'CUT', truncated_fields: ['content'] })));
+    const db = new DatabaseSync(join(root, 'conversations', `${id}.db`));
+    db.exec("CREATE TABLE trajectory_metadata_blob (id text DEFAULT 'main', data blob, PRIMARY KEY (id))");
+    // A varint and a nested message come first, as in agy's own blobs.
+    db.prepare("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)").run(Buffer.concat([field(1, field(1, 'file:///elsewhere')), Buffer.from([0x10, 0x96, 0x01]), ...meta]));
+    db.close();
+  };
+  const typed = (step: number, request: string) => ({ step_index: step, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: at(step),
+    content: `<USER_REQUEST>\n${request}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nINJECTED METADATA\n</ADDITIONAL_METADATA>\n<SKILL>\nINJECTED SKILL\n</SKILL>` });
+  const reply = (step: number, content: string) => ({ step_index: step, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(step), content, thinking: 'SECRET THINKING' });
+  conversation('main-1', [typed(0, 'first question'),
+    { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: at(1), thinking: 'SECRET THINKING', tool_calls: [{ name: 'run_command', args: { CommandLine: 'TOOL CALL' } }] },
+    { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: at(2), content: 'TOOL OUTPUT' },
+    { step_index: 3, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: at(3), content: 'SYSTEM NOTICE' },
+    reply(4, 'final answer'), typed(5, 'second question'), { ...reply(6, 'CANCELLED REPLY'), status: 'CANCELED' }, reply(7, 'second answer'),
+  ], [field(6, 'main-1'), field(7, 'file:///synthetic/project')]);
+  mkdirSync(join(root, 'annotations'));
+  writeFileSync(join(root, 'annotations', 'main-1.pbtxt'), 'title:"Caf\\303\\251 \\"plan\\""');
+  conversation('sub-1', [{ step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: at(0), content: 'SUBAGENT TASK' }, typed(1, 'SUBAGENT PROMPT'), reply(2, 'SUBAGENT ANSWER')],
+    [field(5, 'main-1'), field(6, 'main-1'), field(7, 'file:///synthetic/project')]);
+  mkdirSync(join(root, 'brain', 'no-turn-yet', 'scratch'), { recursive: true });
+  try {
+    const scan = await scanAgy(root);
+    assert.deepEqual(scan.conversations.map(c => [c.id, c.title, c.project, c.date]), [['main-1', 'Café "plan"', '/synthetic/project', '2026-11-21T09:00:00.000Z']]);
+    assert.equal(scan.note, '1 subagent conversation skipped.');
+    const parsed = await readConversation(scan.conversations[0]);
+    assert.deepEqual(parsed.entries.map(e => [e.kind, e.text, e.date]), [['user', 'first question', at(0).replace('Z', '.000Z')], ['talk', 'final answer', at(4).replace('Z', '.000Z')],
+      ['user', 'second question', at(5).replace('Z', '.000Z')], ['talk', 'second answer', at(7).replace('Z', '.000Z')]]);
+    assert.doesNotMatch(JSON.stringify(parsed.entries), /INJECTED|SECRET|TOOL|SYSTEM NOTICE|CANCELLED|CUT|SUBAGENT/);
+    const again = await readConversation({ ...scan.conversations[0], title: 'Renamed', project: '/moved' });
+    assert.deepEqual(again.entries.map(e => e.receipt), parsed.entries.map(e => e.receipt));
+    // Without its database, a subagent still stays out: nothing in it was typed by the user.
+    rmSync(join(root, 'conversations', 'sub-1.db'));
+    lines(join(root, 'brain', 'sub-1', '.system_generated/logs/transcript_full.jsonl'), [{ step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: 'SUBAGENT TASK' }, reply(1, 'SUBAGENT ANSWER')]);
+    const bare = await scanAgy(root);
+    assert.deepEqual(bare.conversations.map(c => c.id), ['main-1']);
+    assert.equal(bare.note, '1 with nothing typed by you skipped.');
   } finally { removeDir(root); }
 });
 

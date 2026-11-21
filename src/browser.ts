@@ -5,7 +5,7 @@ import type { Source } from './import/sources.ts';
 
 // One self-contained, read-only HTML snapshot of a profile's memory.
 // Each import source's name in the page; a source without one shows its label as is.
-const SOURCES = { claude: 'Claude Code', 'claude-memory': 'Claude Code memory', codex: 'Codex', pi: 'Pi / OMP', chatgpt: 'ChatGPT' } satisfies Record<Source, string>;
+const SOURCES = { claude: 'Claude Code', 'claude-memory': 'Claude Code memory', codex: 'Codex', pi: 'Pi / OMP', chatgpt: 'ChatGPT', agy: 'Antigravity CLI' } satisfies Record<Source, string>;
 
 export function exportBrowser(memory: Memory, profile: string, directory = memory.directory) {
   const data = JSON.stringify({

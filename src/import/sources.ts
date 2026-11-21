@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { getAgentDir, parseSkillBlock } from '@earendil-works/pi-coding-agent';
 import { record } from '../core/cache.ts';
 import { bytes, type Kind, type Origin } from '../core/memory.ts';
@@ -13,7 +14,7 @@ import type { ImportedEntry } from '../core/import.ts';
 export type { ImportedEntry };
 
 /** The histories Pi's OptChat imports, as their entries' `origin.source`. */
-export type Source = 'claude' | 'claude-memory' | 'codex' | 'pi' | 'chatgpt';
+export type Source = 'claude' | 'claude-memory' | 'codex' | 'pi' | 'chatgpt' | 'agy';
 export interface Conversation {
   source: Source; id: string; file: string; title: string; project: string; date: string; size: number;
   exported?: Record<string, unknown>;
@@ -336,6 +337,99 @@ async function readClaudeMemory(c: Conversation, signal?: AbortSignal): Promise<
     receipt: `import:${digest(JSON.stringify([c.source, c.id, hash]))}` }] };
 }
 
+/**
+ * Antigravity CLI (`agy`) keeps each conversation's steps in brain/<id>/.system_generated/logs/transcript_full.jsonl.
+ * transcript.jsonl beside it cuts long fields (its `truncated_fields` names them, user messages and replies included), and
+ * chunks/ splits the same bytes across files mid-line, so only the full file holds every message whole.
+ */
+const agyLog = (root: string, id: string) => join(root, 'brain', id, '.system_generated/logs/transcript_full.jsonl');
+/** Each length-delimited top-level field of a protobuf message, first occurrence; other wire types are skipped. */
+function protoFields(b: Uint8Array): Map<number, Uint8Array> {
+  const fields = new Map<number, Uint8Array>();
+  let i = 0;
+  const varint = () => { let n = 0, shift = 1; for (;;) { const x = b[i++]; if (x === undefined) throw new Error('truncated'); n += (x & 0x7f) * shift; shift *= 128; if (x < 0x80) return n; } };
+  while (i < b.length) {
+    const key = varint(), wire = key % 8, field = Math.floor(key / 8);
+    if (wire === 0) varint();
+    else if (wire === 1) i += 8;
+    else if (wire === 5) i += 4;
+    else if (wire === 2) { const n = varint(); if (!fields.has(field)) fields.set(field, b.subarray(i, i + n)); i += n; }
+    else throw new Error(`wire type ${wire}`);
+  }
+  return fields;
+}
+/**
+ * A conversation's metadata in conversations/<id>.db (table trajectory_metadata_blob, row 'main'): field 5 is the conversation
+ * that spawned it, set only for a subagent, and field 7 the workspace URI. Undefined when there is no readable database.
+ */
+async function agyMeta(root: string, id: string): Promise<{ parent?: string; workspace?: string } | undefined> {
+  const { DatabaseSync } = await import('node:sqlite');
+  let db;
+  try { db = new DatabaseSync(join(root, 'conversations', `${id}.db`), { readOnly: true }); } catch { return undefined; }
+  try {
+    const row = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").get();
+    if (!row || !(row.data instanceof Uint8Array)) return undefined;
+    const fields = protoFields(row.data), utf8 = (n: number) => { const v = fields.get(n); return v && new TextDecoder().decode(v); };
+    const uri = utf8(7);
+    return { parent: utf8(5), workspace: uri?.startsWith('file:') ? fileURLToPath(uri) : uri };
+  } catch { return undefined; } finally { db.close(); }
+}
+/** The title agy stores in annotations/<id>.pbtxt (protobuf text format: `title:"…"` with C escapes, octal bytes for UTF-8). */
+async function agyTitle(root: string, id: string): Promise<string | undefined> {
+  const pbtxt = await readFile(join(root, 'annotations', `${id}.pbtxt`), 'utf8').catch(() => '');
+  const quoted = /^\s*title\s*:\s*"((?:[^"\\]|\\.)*)"/m.exec(pbtxt)?.[1];
+  if (quoted === undefined) return undefined;
+  const simple: Record<string, number> = { n: 10, t: 9, r: 13, a: 7, b: 8, f: 12, v: 11 }, out: number[] = [];
+  for (let i = 0; i < quoted.length; i++) {
+    if (quoted[i] !== '\\') { out.push(...Buffer.from(quoted[i])); continue; }
+    const rest = quoted.slice(i + 1), octal = /^[0-7]{1,3}/.exec(rest)?.[0], hex = /^x([0-9a-fA-F]{1,2})/.exec(rest);
+    if (octal) { out.push(parseInt(octal, 8)); i += octal.length; }
+    else if (hex) { out.push(parseInt(hex[1], 16)); i += hex[0].length; }
+    else { out.push(simple[rest[0]] ?? rest.charCodeAt(0)); i++; }
+  }
+  return Buffer.from(out).toString('utf8').trim() || undefined;
+}
+/** What the user typed in an agy USER_INPUT step: its <USER_REQUEST>, never the metadata, settings or skill text agy adds around it. */
+function agyTyped(v: Record<string, unknown>): string | undefined {
+  if (v.type !== 'USER_INPUT' || v.source !== 'USER_EXPLICIT' || typeof v.content !== 'string') return undefined;
+  return /<USER_REQUEST>\r?\n?([\s\S]*?)\r?\n?<\/USER_REQUEST>/.exec(v.content)?.[1] ?? v.content.replace(/<([A-Z_]+)>[\s\S]*?<\/\1>/g, '').trim();
+}
+/** A reply that ended agy's turn: a finished planner step with text and no tool call. Its `thinking` is never read. */
+const agyReply = (v: Record<string, unknown>) => v.type === 'PLANNER_RESPONSE' && v.status === 'DONE' && typeof v.content === 'string'
+  && !(Array.isArray(v.tool_calls) && v.tool_calls.length);
+export async function scanAgy(root = join(homedir(), '.gemini/antigravity-cli'), signal?: AbortSignal): Promise<Scan> {
+  const conversations: Conversation[] = [], warnings: string[] = [];
+  let subagents = 0, untyped = 0;
+  const dirs = await readdir(join(root, 'brain'), { withFileTypes: true }).catch(error => { if (missingSource(error)) return []; throw error; });
+  for (const id of dirs.filter(d => d.isDirectory()).map(d => d.name).sort()) {
+    signal?.throwIfAborted();
+    const file = agyLog(root, id);
+    try {
+      const info = await stat(file);
+      const meta = await agyMeta(root, id);
+      // Spawned by another conversation: its prompt came from that agent, and its answer went back there.
+      if (meta?.parent) { subagents++; continue; }
+      let first = '', date = '';
+      for await (const { value: v } of jsonLines(file, warnings, Infinity, signal)) {
+        date ||= timestamp(v.created_at, '');
+        const typed = agyTyped(v);
+        if (typed?.trim()) { first = typed; break; }
+      }
+      // Nothing the user typed (a subagent whose database is gone, or a conversation with no turn yet): nothing of his to import.
+      if (!first) { untyped++; continue; }
+      conversations.push({ source: 'agy', id, file, project: meta?.workspace ?? join(root, 'brain'), date: date || info.mtime.toISOString(), size: info.size,
+        title: await agyTitle(root, id) ?? first.replace(/\s+/g, ' ').slice(0, 110) });
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!missingSource(error)) throw error;
+      // A brain folder without a transcript has no turn in it.
+    }
+  }
+  const skipped = [subagents && `${subagents} subagent conversation${subagents === 1 ? '' : 's'}`, untyped && `${untyped} with nothing typed by you`].filter(Boolean);
+  return { conversations: conversations.sort((a, b) => b.date.localeCompare(a.date)), warnings,
+    note: skipped.length ? `${skipped.join(' and ')} skipped.` : undefined };
+}
+
 /** Entries of a Pi or OMP session that are not on the path from its last entry back to the root: branches left by a rewind. */
 async function rewound(file: string, signal?: AbortSignal): Promise<Set<string>> {
   const parents = new Map<string, string | undefined>();
@@ -356,7 +450,19 @@ export async function readConversation(c: Conversation, signal?: AbortSignal): P
   if (c.source === 'claude-memory') return readClaudeMemory(c, signal);
   const entries: ImportedEntry[] = [], warnings: string[] = [];
   const add = (id: string, kind: Kind, value: string, date: string, identity = value) => { const entry = imported(c, id, kind, value, date, identity); if (entry) entries.push(entry); };
-  if (c.source === 'chatgpt') {
+  if (c.source === 'agy') {
+    try {
+      for await (const { value: v, line } of jsonLines(c.file, warnings, Infinity, signal)) {
+        const id = typeof v.step_index === 'number' ? `step:${v.step_index}` : `line:${line}`, date = timestamp(v.created_at, c.date), typed = agyTyped(v);
+        if (typed !== undefined) add(id, 'user', typed, date);
+        else if (agyReply(v)) add(id, 'talk', String(v.content), date);
+      }
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!missingSource(error)) throw error;
+      return { entries: [], warnings: [...warnings, missingWarning(c.file)] };
+    }
+  } else if (c.source === 'chatgpt') {
     const mapping = c.exported?.mapping;
     if (!record(mapping)) throw new Error('ChatGPT conversation has no message mapping.');
     // Include every branch once. Parent-first traversal handles missing child timestamps.

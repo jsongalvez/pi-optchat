@@ -10,13 +10,14 @@ The README has the steps. This page lists what each source brings in and how dup
 | Claude Code memories | `~/.claude/projects/*/memory/` |
 | Codex | `~/.codex/sessions`, `~/.codex/archived_sessions` |
 | Pi / OMP | `~/.pi/agent/sessions`, `~/.omp/agent/sessions`, and each OMP profile's `~/.omp/profiles/<name>/agent/sessions` (both write the same session format) |
+| Antigravity CLI (`agy`) | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl` (the shorter `transcript.jsonl` cuts long messages); title from `annotations/<id>.pbtxt`, project and parent from `conversations/<id>.db` |
 | ChatGPT export | A ZIP, folder, or `conversations.json`. A ZIP is read with `unzip` on macOS/Linux and the built-in `tar.exe` on Windows; nothing is extracted to disk. |
 
 Scanning is local and makes no model calls.
 
 ## Selecting
 
-For Claude Code, its memories, Codex, and Pi / OMP, pick projects (busiest first), optionally filter by start date, then take all conversations or pick some.
+For Claude Code, its memories, Codex, Pi / OMP and Antigravity CLI, pick projects (busiest first), optionally filter by start date, then take all conversations or pick some.
 
 | Key | Action |
 | --- | --- |
@@ -47,6 +48,7 @@ Left out:
 - The messages OMP injects (reminders, background job notices).
 - For Pi / OMP, the skill's text and command output: `/skill:name args`, `!command` and `$code` stay as typed. `!!` and `$$` commands, kept from the model, stay out.
 - Pi sessions that ran under OptChat: their messages are already in a profile's memory.
+- Antigravity subagent conversations (their database names the conversation that spawned them), the metadata, settings and skill text agy wraps around what you typed, its system messages, and its model's thinking.
 
 Also:
 

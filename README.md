@@ -7,7 +7,7 @@ A Pi extension that gives you one endless chat per profile, remembered through a
 - **Memory**: every message is kept, and each turn starts from a fresh context holding a bounded view of everything so far.
 - **Profiles**: separate memories and instructions, such as `work` and `personal`.
 - **Subagents**: delegate tasks to background agents, watch them live, and send them guidance.
-- **Import**: bring in history from Claude Code (conversations and memories), Codex, Pi and [OMP](https://github.com/can1357/oh-my-pi), or ChatGPT.
+- **Import**: bring in history from Claude Code (conversations and memories), Codex, Pi and [OMP](https://github.com/can1357/oh-my-pi), Antigravity CLI, or ChatGPT.
 - **Connected windows**: a second Pi window on the same profile becomes a subagent you talk to directly, or opens an existing background subagent.
 
 It runs inside ordinary Pi, with no fork or separate launcher.
@@ -171,7 +171,7 @@ Details (deleting agents, interrupts, usage caveats, failed summaries): [docs/in
 
 Pick the destination profile, then run `/optchat import`.
 
-1. **Source**: Claude Code, Claude Code memories, Codex, Pi / OMP, or a ChatGPT export (ZIP, folder, or `conversations.json`). Scanning is local and makes no model calls.
+1. **Source**: Claude Code, Claude Code memories, Codex, Pi / OMP, Antigravity CLI, or a ChatGPT export (ZIP, folder, or `conversations.json`). Scanning is local and makes no model calls.
 2. **Select**: for the local sources, pick projects (busiest first), optionally filter by start date, then take all conversations or pick some.
 3. **Mode** (only if the profile already has history): **Append** keeps existing summaries and adds the import (faster, cheaper); **Rebuild by conversation start date** regenerates the whole tree.
 4. **Preview**: destination, new and duplicate counts, text size, rough token estimate, and compactor. A big import costs about 3x that estimate in compactor input.
