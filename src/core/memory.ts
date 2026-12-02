@@ -198,6 +198,11 @@ export class Memory {
     this.root.push(message); this.push(entry.i); if (this.fit()) this.save(); this.schedule();
     return entry;
   }
+  /** Resolves once every write made so far is in the store; throws if an append failed, so a caller never treats lost messages as saved. */
+  async saved() {
+    await this.writing;
+    if (this.failed) throw new Error(`Memory could not be saved: ${this.failed}`);
+  }
   node(part: Part) { return this.tree.get(key(part)); }
   /** Message `i`'s text, from the store. */
   text(i: number) { return this.unsaved.texts.get(i) ?? this.store.text(i); }

@@ -30,7 +30,7 @@ export function pendingImport(dir: string): ImportJob | undefined {
     created: j.created, added: Number(j.added), skipped: Number(j.skipped), total: Number(j.total), inputBytes: Number(j.inputBytes) };
 }
 /** Pi also drops a Claude message copied into a forked session (`copyKey`). */
-export const deduplicate = (existing: readonly Entry[], incoming: readonly ImportedEntry[]) => dedupe(existing, incoming, copyKey);
+export const deduplicate = (existing: readonly (Entry | ImportedEntry)[], incoming: readonly ImportedEntry[]) => dedupe(existing, incoming, copyKey);
 /** Call only while holding the profile lock, after closing its old Memory worker. */
 export function prepareImport(dir: string, old: Memory, incoming: readonly ImportedEntry[], mode: ImportMode): ImportJob | undefined {
   if (pendingImport(dir)) throw new Error('Resume or discard the pending import first.');
