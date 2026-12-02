@@ -28,6 +28,7 @@ import { Inbox } from './inbox.ts';
 import { checkpoint } from './checkpoint.ts';
 import { pendingImport, prepareImport, runImport, discardImport } from './import/job.ts';
 import { chooseImport, showProgress } from './import/ui.ts';
+import { drainAgyQueue } from './import/agy-queue.ts';
 import { UsageLedger } from './usage.ts';
 import { agentLabel, oneLine, showInspector, type InspectorPage } from './inspector.ts';
 import { showAgentView } from './agent-view.ts';
@@ -112,6 +113,19 @@ export default function optchat(pi: ExtensionAPI) {
   const isPendingReport = (s: unknown): s is string | { text: string; count?: number } =>
     typeof s === 'string' || record(s) && typeof s.text === 'string' && (s.count === undefined || typeof s.count === 'number');
   const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+  /** agy's Stop hook queues its conversations, and its own sync defers to the Pi holding the profile, so this Pi adds them to its
+   * open memory: when the profile opens and at each run's start. One drain at a time. */
+  let agyDrain = Promise.resolve();
+  const drainAgy = (ctx: ExtensionContext) => {
+    const a = active;
+    if (!a) return agyDrain;
+    agyDrain = agyDrain.then(async () => {
+      if (active !== a || stopping || importing || pendingImport(a.dir)) return;
+      const { added, conversations } = await drainAgyQueue(a.dir, a.memory, warning => ctx.ui.notify(`OptChat: ${warning}`, 'warning'));
+      if (added) { ctx.ui.notify(`OptChat added ${added} messages from ${conversations} Antigravity conversations.`, 'info'); status(ctx); }
+    }).catch(error => ctx.ui.notify(`OptChat could not add Antigravity conversations: ${errorText(error)}`, 'error'));
+    return agyDrain;
+  };
   pi.registerFlag('optchat-profile', { description: 'OptChat profile (required for noninteractive sessions without a saved binding)', type: 'string' });
   pi.registerFlag('optchat-connect', { description: 'pi -p or RPC on a profile open in another Pi: auto (join it if busy, default), join (only join), off (error if busy)', type: 'string', default: 'auto' });
   pi.registerFlag('optchat-agent', { description: 'Open an existing background agent by exact ID in this terminal (TUI only; requires a running profile owner)', type: 'string' });
@@ -303,6 +317,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !importing && !pendingImport(dir), deliverReport, patch => configure(ctx, patch));
       untitle = children.subscribe(() => showTitle(ctx)); showTitle(ctx);
       status(ctx);
+      void drainAgy(ctx);
       ctx.ui.notify(`${brand} · ${name} · ${memory.root.length} messages\nCompactor: ${config.compactor.provider}/${config.compactor.model} (${config.compactor.thinking})`, 'info');
       const queuedReports = [...reports];
       let resumed: Promise<void> = Promise.resolve();
@@ -479,6 +494,7 @@ export default function optchat(pi: ExtensionAPI) {
     flush(); run = []; announced.clear(); logged = 0; keep = 0; view = undefined; runStarted = true; wake = event.messageType === 'custom';
     previous = a.config.previousExchange ? previousExchange(ctx.sessionManager.getBranch(), a.config.previousExchangeKB * 1000) : [];
     pi.appendEntry(RUN_BOUNDARY, { state: 'start' });
+    await drainAgy(ctx);
     // Pi's own prompt sections (AGENTS.md files, skills, cwd) stay; the profile's instructions go last.
     syncSearch(a.config);
     const { customPrompt, instructions } = promptSections(leadPrompt(a.dir, a.config, event.systemPromptOptions.contextFiles.map(file => file.path)));
