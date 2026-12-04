@@ -162,10 +162,11 @@ export class Memory {
   lastError?: string;
 
   /** `saved` is what `store.load()` gave (see `openMemory`). `jobs`: summaries built at once, and how many unbuilt lines a new
-   * message's node waits behind. Pi's chat and imports pass the "Summaries at once" setting. */
+   * message's node waits behind. Pi's chat and imports pass the "Summaries at once" setting. `turnWaitMs`: how long a 'turn'
+   * wait may last before it goes on with placeholders, so a backlog (an import, a day's history) can't hold a turn hostage. */
   constructor({ store, saved }: { store: Store; saved: Saved }, private readonly compress: Compressor,
     private readonly warn: (s: string) => void = console.error,
-    readonly budget = VIEW, private readonly jobs = 8, private readonly retryMs = 10_000) {
+    readonly budget = VIEW, private readonly jobs = 8, private readonly retryMs = 10_000, private readonly turnWaitMs = 0) {
     this.chat = new Sawtooth(budget, budget / 2, part => this.node(part));
     this.compaction = new Sawtooth(budget / 4, budget / 8, part => this.node(part));
     this.store = store;
@@ -392,22 +393,29 @@ export class Memory {
     const parent = { l: l + 1, i: Math.floor(i / 2) };
     if (!this.node(parent) && this.node({ l, i: i % 2 ? i - 1 : i + 1 })) this.merges.set(key(parent), parent);
   }
-  /** A 'turn' waits until every part of the view is built, or until everything pending has failed: it then goes on with placeholders
-   * for the missing lines, `lastError` says why, and the failed nodes are still retried in the background. 'tree' waits for every
-   * node, through failures. As in the recipe, the view may run over budget until pending merges land.
+  /** A 'turn' waits until every part of the view is built, or until everything pending has failed, or until `turnWaitMs` is up: it
+   * then goes on with placeholders for the missing lines (`lastError` says why, when one failed), and the nodes are still built in
+   * the background. Without the deadline a fold of imported or long-ago history held every turn for minutes, since the wait covered
+   * the whole backlog while the scheduler worked it in log order. 'tree' waits for every node, through failures: an import needs its
+   * whole tree. As in the recipe, the view may run over budget until pending merges land.
    * 'ahead' (imports) waits until a new message's node would start at once. Due merges count too: messages go first, so a steady
    * stream of them would otherwise take every worker and the views could never merge. */
   async settle(signal?: AbortSignal, until: 'turn' | 'tree' | 'ahead' = 'turn'): Promise<void> {
+    const deadline = until === 'turn' && this.turnWaitMs > 0 ? Date.now() + this.turnWaitMs : undefined;
     const done = () => until === 'tree' ? this.ready && this.busy.size === 0 && this.tree.size === this.expectedNodes()
       : until === 'ahead' ? this.unbuilt.size + this.merges.size < this.jobs
-      : this.ready || this.stalled;
+      : this.ready || this.stalled || (deadline !== undefined && Date.now() >= deadline);
     if (done()) return;
     if (this.stopped || signal?.aborted) throw new Error('Memory wait cancelled.');
     await new Promise<void>((resolve, reject) => {
-      const cleanup = () => { this.listeners.delete(check); signal?.removeEventListener('abort', abort); };
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => { this.listeners.delete(check); signal?.removeEventListener('abort', abort); if (timer !== undefined) clearTimeout(timer); };
       const abort = () => { cleanup(); reject(new Error('Memory wait cancelled.')); };
       const check = () => { if (this.stopped) abort(); else if (done()) { cleanup(); resolve(); } };
-      this.listeners.add(check); signal?.addEventListener('abort', abort, { once: true }); check();
+      this.listeners.add(check); signal?.addEventListener('abort', abort, { once: true });
+      // The deadline wakes the wait even while nothing builds or fails, so no build's outcome can hold it past it.
+      if (deadline !== undefined) timer = setTimeout(check, Math.max(0, deadline - Date.now()));
+      check();
     });
   }
   private expectedNodes() {
@@ -474,9 +482,10 @@ export class Memory {
   }
 }
 
-/** `jobs`: summaries built at once (8). `retryMs`: how long a failed summary waits before it is tried again. */
-export interface MemoryOptions { warn?: (s: string) => void; budget?: number; jobs?: number; retryMs?: number }
+/** `jobs`: summaries built at once (8). `retryMs`: how long a failed summary waits before it is tried again. `turnWaitMs`: how
+ * long a 'turn' wait may last before it goes on with placeholders (0: until the view is built or every pending summary has failed). */
+export interface MemoryOptions { warn?: (s: string) => void; budget?: number; jobs?: number; retryMs?: number; turnWaitMs?: number }
 /** Loads a store and opens its memory. */
-export async function openMemory(store: Store, compress: Compressor, { warn, budget, jobs, retryMs }: MemoryOptions = {}) {
-  return new Memory({ store, saved: await store.load() }, compress, warn, budget, jobs, retryMs);
+export async function openMemory(store: Store, compress: Compressor, { warn, budget, jobs, retryMs, turnWaitMs }: MemoryOptions = {}) {
+  return new Memory({ store, saved: await store.load() }, compress, warn, budget, jobs, retryMs, turnWaitMs);
 }

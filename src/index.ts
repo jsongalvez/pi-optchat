@@ -49,6 +49,10 @@ function boundProfile(entries: readonly FileEntry[]) {
   return record(saved?.data) && typeof saved.data.name === 'string' ? saved.data.name : undefined;
 }
 const CONNECT_MODES = ['auto', 'join', 'off'] as const;
+/** How long a turn waits for its memory view before going on with placeholders. A fold of imported or long-ago history is minutes of
+ * compactions (2026-12-04: an agy import left ~250 messages, and the next turn waited 8+ minutes with no way past it, three times
+ * aborted); the profile stays usable if the fold finishes in the background instead. */
+const TURN_WAIT_MS = 20_000;
 /** Print mode routes `process.stdout` to stderr so only the answer reaches stdout; the joined reply goes to fd 1 itself. */
 async function printReply(text: string) {
   const bytes = Buffer.from(`${text}\n`);
@@ -296,7 +300,7 @@ export default function optchat(pi: ExtensionAPI) {
       const memory = await Memory.open(memoryDirectory(dir), createCompressor(ctx.modelRegistry, () => config.compactor, { onUsage: message => {
         usage.compression(message, 'compactor', sessionId);
         status(ctx);
-      }, accepted: () => config.summaryAcceptBytes }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs });
+      }, accepted: () => config.summaryAcceptBytes }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs, turnWaitMs: TURN_WAIT_MS });
       openingMemory = memory;
       const inbox = new Inbox(dir);
       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
@@ -575,8 +579,8 @@ export default function optchat(pi: ExtensionAPI) {
         // A misconfigured summarizer retries forever, so say why instead of spinning silently.
         let shown: string | undefined;
         const show = () => {
-          const error = a.memory.lastError;
-          const text = `Waiting for OptChat summaries…${error ? ` failing: ${oneLine(error)}${error.includes('/optchat') ? '' : ' (see /optchat model)'}` : ''}`;
+          const error = a.memory.lastError, { done, total } = a.memory.progress();
+          const text = `Waiting for OptChat summaries…${total ? ` ${done}/${total}` : ''}${error ? ` failing: ${oneLine(error)}${error.includes('/optchat') ? '' : ' (see /optchat model)'}` : ''}`;
           if (text !== shown) ctx.ui.setWorkingMessage(shown = text);
         };
         show();

@@ -6,15 +6,15 @@ import { FileReader, FileStore, storeFor } from './store.ts';
 export class Memory extends CoreMemory {
   readonly directory: string;
   /** Opens the memory in `directory` through the store `storeFor` picks, after its load. */
-  static async open(directory: string, compress: Compressor, { warn = console.error, budget, jobs, retryMs }: MemoryOptions = {}) {
+  static async open(directory: string, compress: Compressor, { warn = console.error, budget, jobs, retryMs, turnWaitMs }: MemoryOptions = {}) {
     const store = storeFor(directory, warn);
-    return new Memory({ directory, store, saved: await store.load() }, compress, warn, budget, jobs, retryMs);
+    return new Memory({ directory, store, saved: await store.load() }, compress, warn, budget, jobs, retryMs, turnWaitMs);
   }
   /** A directory alone opens a FileStore there. */
   constructor(source: string | { directory: string; store: Store; saved: Saved }, compress: Compressor,
-    warn: (s: string) => void = console.error, budget = VIEW, jobs = 8, retryMs = 10_000) {
+    warn: (s: string) => void = console.error, budget = VIEW, jobs = 8, retryMs = 10_000, turnWaitMs = 0) {
     const opened = typeof source === 'string' ? fileMemory(source, warn) : source;
-    super(opened, compress, warn, budget, jobs, retryMs);
+    super(opened, compress, warn, budget, jobs, retryMs, turnWaitMs);
     this.directory = opened.directory;
   }
 }

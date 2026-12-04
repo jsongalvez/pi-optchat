@@ -116,6 +116,26 @@ test('a turn waits for the view to be built, not for merges that bring it under 
   } finally { release(); await memory.close(); removeDir(dir); }
 });
 
+test('a turn goes on at its wait deadline with a placeholder, and the backlog still builds behind it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-test-'));
+  let release = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  // A 600-byte message needs the compactor, which holds it: without the deadline the turn waits as long as the fold takes.
+  const memory = new Memory(dir, async () => { await gate; return 'summary'; }, () => {}, 128000, 8, 10_000, 60);
+  try {
+    memory.append('user', 'a'.repeat(600));
+    const began = Date.now();
+    await memory.settle(AbortSignal.timeout(2000));
+    const waited = Date.now() - began;
+    assert.ok(waited >= 50 && waited < 1500, `the turn went on at its deadline: it waited ${waited}ms, not for the fold`);
+    assert.ok(!memory.ready, 'with a placeholder for the line still being built');
+    assert.match(memory.render(), /not summarized yet/);
+    release();
+    await memory.settle(AbortSignal.timeout(2000), 'tree');
+    assert.ok(memory.ready, 'the line builds in the background, as the tree wait shows');
+  } finally { release(); await memory.close(); removeDir(dir); }
+});
+
 test('progress counts summaries against the largest backlog since it was last empty', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-test-'));
   let release = () => {};
