@@ -6,7 +6,7 @@ import type { BoardState, Task } from './types.ts';
 export interface TaskRow {
   id: string; title: string; words?: string; state: Task['state']; attempt?: string; attemptState?: string; run?: string;
   /** Who owes the next step, and what. */
-  owes: string; since: string; evidence?: string; blocked?: string; landed?: string; problem?: string;
+  owes: string; since: string; evidence?: string; blocked?: string; landed?: string; landedReason?: string; problem?: string;
   /** Filled by the spend ledger (cost.ts) when one is attached. */
   cost?: { usd: number; tokens: number; cacheRead: number; unknown: number };
   /** For the owner's views (view.ts): the worker's model, the goal, how many attempts, when work first started and last moved, the
@@ -80,7 +80,7 @@ export function projection(state: BoardState, now: Date): BoardView {
       : a?.state === 'paused' ? `paused: ${a.pause?.service} 5h meter near its limit; resumes after the reset` : a?.state === 'silent' ? `no progress since ${a.progress}` : undefined;
     return { id: task.id, title: task.title, ...task.words ? { words: task.words } : {}, state: task.state, ...a ? { attempt: `#${a.n}`, attemptState: a.state, ...a.run ? { run: a.run } : {} } : {},
       owes: owes(state, task), since: a?.progress ?? '', ...evidenceText(task) ? { evidence: evidenceText(task) } : {},
-      ...task.blocked ? { blocked: `${task.blocked.reason}: ${task.blocked.note}` } : {}, ...task.landed ? { landed: task.landed } : {}, ...problem ? { problem } : {},
+      ...task.blocked ? { blocked: `${task.blocked.reason}: ${task.blocked.note}` } : {}, ...task.landed ? { landed: task.landed } : {}, ...task.landedReason ? { landedReason: task.landedReason } : {}, ...problem ? { problem } : {},
       ...task.worker.model ? { model: task.worker.model } : {}, goal: task.goal, attempts: task.attempts.length, ...task.attempts[0] ? { started: task.attempts[0].started, updated: a!.progress } : {},
       ...last ? { news: { at: last.at, text: last.text } } : {}, ...report ? { report } : {}, commits };
   });

@@ -1,6 +1,6 @@
 // Guards landing integrity for writers: each writer works in its own clone, so concurrent commits never share an index (the
-// five-helper incident) and none is empty; accepted commits land one at a time on the current target, never forced; empty
-// landings, failed tests, and merge conflicts are refused with the worker clone kept.
+// five-helper incident) and none is empty; accepted commits land one at a time on the current target, never forced; a patch
+// already on the target is recorded landed, and failing tests and merge conflicts are refused with the worker clone kept.
 import { test } from 'node:test';
 import { scratch } from './scratch.ts';
 import assert from 'node:assert/strict';
@@ -60,19 +60,21 @@ test('a target that moved since the base still lands (merged and rechecked)', as
   assert.deepEqual(w.remoteFiles().sort(), ['base.txt', 'f1.txt', 'other.txt']);
 });
 
-test('an empty landing, failing tests and a conflict are refused; the worker clone is kept and the orchestrator told', async () => {
+test('a patch already on the target is recorded landed; failing tests and a conflict are refused, clones kept and the orchestrator told', async () => {
   const w = world();
   const s = w.start('t1');
   sh(s.clone, 'echo same > f1.txt && git add -A && git commit -qm a');
   sh(w.dir, `git clone -q ${w.bare} other && cd other && git config user.email t@t && git config user.name t && echo same > f1.txt && git add -A && git commit -qm "already there" && git push -q origin main`);
+  const there = sh(w.dir, 'git -C other rev-parse HEAD');
   w.accept('t1');
-  await assert.rejects(() => w.ws.integrate(w.board.state.tasks.get('t1')!), /empty landings are refused/);
-  assert.ok(existsSync(s.clone));
+  assert.match(await w.ws.integrate(w.board.state.tasks.get('t1')!), /already on origin\/main: recorded as landed/);
+  assert.equal(w.board.state.tasks.get('t1')!.landed, there, 'landed at the commit on the target, with no merge or push');
+  assert.ok(!existsSync(s.clone), 'the worker clone goes once recorded landed');
   const c = w.start('t2');
   sh(c.clone, 'echo mine > f1.txt && git add -A && git commit -qm conflict');
   w.accept('t2');
   await assert.rejects(() => w.ws.integrate(w.board.state.tasks.get('t2')!), /does not merge cleanly/);
-  assert.equal(w.board.pending(to => to === 'orchestrator').filter(d => /Integration of/.test(d.text)).length, 2);
+  assert.equal(w.board.pending(to => to === 'orchestrator').filter(d => /Integration of/.test(d.text)).length, 1, 'only the conflict escalated');
   const f = world(['build', 'push'], 'exit 3');
   const s3 = f.start('t1'); sh(s3.clone, 'echo a > f1.txt && git add -A && git commit -qm a'); f.accept('t1');
   await assert.rejects(() => f.ws.integrate(f.board.state.tasks.get('t1')!), /tests failed/);

@@ -61,6 +61,8 @@ export interface Task {
   blocked?: { reason: BlockReason; note: string; from: TaskState };
   /** Set by integration (slice 3): the commit that landed. */
   landed?: string;
+  /** Why landing was recorded without a merge (the work was already on the target), when recorded. */
+  landedReason?: string;
 }
 
 /** One durable obligation: written in the same journal line as the transition that creates it, acknowledged by its recipient

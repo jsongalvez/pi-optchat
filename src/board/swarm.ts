@@ -21,7 +21,8 @@ import type { Delivery, Task } from './types.ts';
 import { RELAY_RULES, reviewerBrief, workerBrief } from './prompts.ts';
 import { readSettings, roleChoice } from './settings.ts';
 import { appendReceipt, assertListed, freeOpencodeId, OPENCODE_PREFIX, parseTokens, readReceipts, startOpencode, type Live } from './opencode.ts';
-import { buildEvidence } from './evidence.ts';
+import { containedSha, repoPath } from './destination.ts';
+import { buildEvidence, tryGit } from './evidence.ts';
 import { COVERAGE, gatedRuntime, providerOf, Spend, type Block } from './spend.ts';
 import { Watchdog } from './watchdog.ts';
 import type { UsageEntry } from '../usage.ts';
@@ -299,6 +300,28 @@ export class Swarm {
     const task = this.open().state.tasks.get(id);
     if (!task) throw new BoardRefusal(`No task ${id}.`);
     return this.deps.workspace.integrate(task);
+  }
+  /** Records accepted work that is already on its repository's branch as landed, by hand: the reviewed commit is verified
+   * against the branch tip (the same commit, or the same patch under another sha), the caller's reason is recorded, and
+   * nothing is merged or pushed. Work that is not there is refused. */
+  markLanded(id: string, reason: string, actor: 'lead' | 'orchestrator' = 'orchestrator'): string {
+    if (!reason?.trim()) throw new BoardRefusal('Marking a task landed by hand needs a recorded reason.');
+    const board = this.open(), now = board.state.tasks.get(id);
+    if (!now) throw new BoardRefusal(`No task ${id}.`);
+    if (now.state !== 'accepted') throw new BoardRefusal(`${id} is not accepted.`);
+    if (now.landed) return `${id} already landed at ${now.landed}.`;
+    const e = now.evidence;
+    if (e?.kind !== 'commit') throw new BoardRefusal(`${id} has no commit to verify against its branch; marking landed by hand is for accepted repository work already on the branch.`);
+    if (!now.repo) throw new BoardRefusal(`${id} has no repository branch to verify against.`);
+    const source = repoPath(now.repo.path);
+    if (!tryGit(source, 'rev-parse', '--git-dir')) throw new BoardRefusal(`${source} is not a git repository.`);
+    const target = tryGit(source, 'rev-parse', '--verify', `${now.repo.branch}^{commit}`);
+    if (!target) throw new BoardRefusal(`No branch ${now.repo.branch} in ${source}.`);
+    if (tryGit(source, 'cat-file', '-e', `${e.sha}^{commit}`) === undefined) tryGit(source, 'fetch', '-q', e.repo, e.sha);
+    const present = containedSha(source, e.sha, target);
+    if (!present) throw new BoardRefusal(`${id} is not on ${now.repo.branch}: commit ${e.sha.slice(0, 10)} is neither on ${target.slice(0, 10)} nor the same patch as a commit there; integrate it instead.`);
+    board.do(actor, { type: 'landed', task: id, sha: present, reason: reason.trim() });
+    return `${id} marked landed at ${present.slice(0, 10)} on ${now.repo.branch} (${reason.trim()}); nothing merged or pushed.`;
   }
   /** Children's hooks for the runs this swarm started. */
   readonly hooks = {

@@ -9,6 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { Board } from '../src/board/board.ts';
 import { buildEvidence } from '../src/board/evidence.ts';
+import { Swarm } from '../src/board/swarm.ts';
 import { leadTool } from '../src/board/tools.ts';
 import { Workspaces } from '../src/board/workspace.ts';
 
@@ -67,4 +68,61 @@ test('integrate fills a legacy task without a remote, and records a commit alrea
   n.board.do('reviewer:t1#1', { type: 'review', task: 't1', verdict: 'pass', reason: 'ok' });
   n.board.do('orchestrator', { type: 'accept', task: 't1' });
   await assert.rejects(() => nws.integrate(n.board.state.tasks.get('t1')!), /tracks no upstream/);
+});
+
+test('the same patch under another sha lands at the destination commit with no merge or push; mark_landed records verified by-hand work with a reason and refuses work that is not there', async () => {
+  // Cherry-picked by hand onto the destination: integrate records it landed at that commit instead of escalating an empty merge.
+  const w = world(true);
+  w.board.do('lead', { type: 'create', task: { id: 't1', words: 'go', title: 't1', goal: 'g', owned: ['f*'], repo: { path: w.source, branch: 'main', remote: 'origin' } } });
+  const ws = new Workspaces(() => w.board, { root: join(w.dir, 'clones'), minFreeGb: 0 });
+  const space = ws.prepare(w.board.state.tasks.get('t1')!, 1);
+  w.board.do('orchestrator', { type: 'claim', task: 't1', ...space });
+  sh(space.clone, 'echo a > f1.txt && git add -A && git commit -qm a');
+  const sha = sh(space.clone, 'git rev-parse HEAD');
+  const hand = join(w.dir, 'by-hand');
+  sh(w.dir, `git clone -q ${w.bare} ${hand} && cd ${hand} && git config user.email t@t && git config user.name t && echo other > other.txt && git add . && git commit -qm other && git fetch -q ${space.clone} ${sha} && git cherry-pick ${sha} && git push -q origin main`);
+  const there = sh(hand, 'git rev-parse HEAD');
+  assert.notEqual(there, sha);
+  const t = w.board.state.tasks.get('t1')!;
+  w.board.do('worker:t1#1', { type: 'submit', task: 't1', attempt: 1, evidence: buildEvidence(t, { kind: 'commit', repo: space.clone }, space.base, space.clone) });
+  w.board.do('reviewer:t1#1', { type: 'review', task: 't1', verdict: 'pass', reason: 'ok' });
+  w.board.do('orchestrator', { type: 'accept', task: 't1' });
+  assert.match(await ws.integrate(w.board.state.tasks.get('t1')!), /already on origin\/main: recorded as landed/);
+  assert.equal(w.board.state.tasks.get('t1')!.landed, there, 'landed at the commit on the destination, not the worker sha');
+  assert.match(w.board.state.tasks.get('t1')!.landedReason ?? '', /already on origin\/main/);
+  assert.equal(sh(w.dir, `git --git-dir=${w.bare} rev-parse main`), there, 'nothing merged or pushed');
+  assert.equal(w.board.pending(to => to === 'orchestrator').filter(x => /Integration of/.test(x.text)).length, 0, 'nothing escalated');
+  // By hand: accepted work verified on the local branch is marked landed with a recorded reason; work not there is refused.
+  const m = world(true);
+  const swarm = new Swarm({ profileDirectory: m.dir, warn: () => {}, lead: async () => {} } as never);
+  try {
+    const board = swarm.open();
+    const mws = new Workspaces(() => board, { root: join(m.dir, 'clones'), minFreeGb: 0 });
+    const accepted = (id: string, landByHand: boolean) => {
+      board.do('lead', { type: 'create', task: { id, words: 'go', title: id, goal: 'g', owned: ['f*'], repo: { path: m.source, branch: 'main', remote: 'origin' } } });
+      const sp = mws.prepare(board.state.tasks.get(id)!, 1);
+      board.do('orchestrator', { type: 'claim', task: id, ...sp });
+      sh(sp.clone, `echo ${id} > f-${id}.txt && git add -A && git commit -qm ${id}`);
+      const commit = sh(sp.clone, 'git rev-parse HEAD');
+      if (landByHand) sh(m.source, `git config receive.denyCurrentBranch updateInstead && git -C ${sp.clone} push -q ${m.source} HEAD:refs/heads/main`);
+      const task = board.state.tasks.get(id)!;
+      board.do(`worker:${id}#1`, { type: 'submit', task: id, attempt: 1, evidence: buildEvidence(task, { kind: 'commit', repo: sp.clone }, sp.base, sp.clone) });
+      board.do(`reviewer:${id}#1`, { type: 'review', task: id, verdict: 'pass', reason: 'ok' });
+      board.do('orchestrator', { type: 'accept', task: id });
+      return commit;
+    };
+    const byHand = accepted('t2', true);
+    accepted('t3', false);
+    assert.throws(() => swarm.markLanded('t2', '', 'lead'), /needs a recorded reason/);
+    assert.throws(() => swarm.markLanded('t3', 'landed by hand', 'orchestrator'), /is not on main/);
+    assert.equal(board.state.tasks.get('t3')!.landed, undefined, 'a commit that is not there is not recorded landed');
+    const lead = leadTool(() => swarm) as any;
+    const marked = (await lead.execute('x', { action: 'mark_landed', task: 't2', reason: 'pushed by hand to local main' })).content[0].text as string;
+    assert.match(marked, /marked landed/);
+    assert.equal(board.state.tasks.get('t2')!.landed, byHand);
+    assert.equal(board.state.tasks.get('t2')!.landedReason, 'pushed by hand to local main');
+    assert.equal(sh(m.dir, `git --git-dir=${m.bare} rev-list --count main`), '1', 'marking landed pushed nothing');
+    // The journal replay agrees: reopening the board keeps the reason.
+    assert.equal(new Board(board.dir).state.tasks.get('t2')!.landedReason, 'pushed by hand to local main');
+  } finally { await swarm.close(); }
 });

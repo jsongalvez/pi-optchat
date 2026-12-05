@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, rmSync, statfsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { BoardRefusal, type Board } from './board.ts';
 import { git, outOfScope, tryGit } from './evidence.ts';
-import { repoPath, resolveDestination } from './destination.ts';
+import { containedSha, repoPath, resolveDestination } from './destination.ts';
 import { Serial } from './inbox.ts';
 import { cleanJunk, diskNote, logFreed } from './disk.ts';
 import type { Task } from './types.ts';
@@ -84,13 +84,18 @@ export class Workspaces {
       git(this.options.root, 'clone', '-q', '--branch', branch, url, dir);
       for (const key of ['user.name', 'user.email']) { const v = tryGit(source, 'config', key); if (v) git(dir, 'config', key, v); }
       const target = git(dir, 'rev-parse', 'HEAD');
-      if (tryGit(dir, 'fetch', '-q', e.repo, e.sha) === undefined || tryGit(dir, 'cat-file', '-e', `${e.sha}^{commit}`) === undefined)
+      // The worker's clone may already be gone: the commit is then usable only if the destination clone already has it.
+      tryGit(dir, 'fetch', '-q', e.repo, e.sha);
+      if (tryGit(dir, 'cat-file', '-e', `${e.sha}^{commit}`) === undefined)
         this.block(now, `could not fetch ${e.sha} from ${e.repo}.`);
-      // The reviewed commit is already in the destination: record it as landed; no merge, no push, no empty landing.
-      if (tryGit(dir, 'merge-base', '--is-ancestor', e.sha, target) !== undefined) {
-        board.do('system', { type: 'landed', task: task.id, sha: e.sha });
+      // The reviewed work is already in the destination (the same commit, or the same patch under another sha): record it as
+      // landed; no merge, no push, no empty landing.
+      const present = containedSha(dir, e.sha, target);
+      if (present) {
+        board.do('system', { type: 'landed', task: task.id, sha: present,
+          reason: present === e.sha ? `commit already on ${remote}/${branch}` : `same patch as ${e.sha} already on ${remote}/${branch}` });
         if (attempt?.clone?.startsWith(this.options.root)) rmSync(attempt.clone, { recursive: true, force: true });
-        return `${task.id} was already on ${remote}/${branch}: recorded as landed at ${e.sha.slice(0, 10)}; nothing merged or pushed.`;
+        return `${task.id} was already on ${remote}/${branch}: recorded as landed at ${present.slice(0, 10)}; nothing merged or pushed.`;
       }
       if (tryGit(dir, 'merge', '-q', '--no-ff', '--no-edit', '-m', `swarm: land ${task.id} (${task.title})`, e.sha) === undefined) {
         tryGit(dir, 'merge', '--abort'); this.block(now, `${e.sha} does not merge cleanly onto ${remote}/${branch} (${target.slice(0, 10)}); send it back for a new attempt on the current target.`);

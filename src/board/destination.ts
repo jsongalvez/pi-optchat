@@ -1,6 +1,9 @@
 /** The one place a task's landing destination (repository + branch + remote) is derived. A push-bound task's destination comes from
  * what the caller named, else from the repository's tracked upstream; it is never guessed. Creation and integration both call this,
- * so a legacy task with a gap is filled the way a new one is, and an ambiguous or missing upstream is refused the same way. */
+ * so a legacy task with a gap is filled the way a new one is, and an ambiguous or missing upstream is refused the same way. Also
+ * here: whether a reviewed commit is already contained in a destination tip (the same commit, or the same patch under another
+ * sha), shared by integration and by marking landed by hand. */
+import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { BoardRefusal } from './board.ts';
 import { tryGit } from './evidence.ts';
@@ -26,4 +29,26 @@ export function resolveDestination(spec: { path: string; branch?: string; remote
   if (!remotes.includes(remote)) throw new BoardRefusal(`Branch ${branch} of ${path} tracks ${remote}, which is not a configured remote.`);
   if (merge !== branch) throw new BoardRefusal(`Branch ${branch} of ${path} tracks ${remote}/${merge}, a different branch name; the landing destination is ambiguous, so name it.`);
   return { path: spec.path, branch, remote };
+}
+
+const gitOut = (repo: string, args: string[], input?: string) =>
+  execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', input, maxBuffer: 256 * 1024 * 1024 }).trim();
+
+/** The commit on `target` that already contains `sha`'s work in `repo`, or undefined when it does not. The same commit is an
+ * ancestor of the tip; the same patch under another sha (cherry-picked by hand) is every commit git cherry reports for
+ * `sha`'s range as patch-equivalent ('-'), and then that commit is found by patch-id. A commit that is not there (or whose
+ * object the repo does not have) gets undefined, so integration proceeds as usual. */
+export function containedSha(repo: string, sha: string, target: string): string | undefined {
+  if (tryGit(repo, 'cat-file', '-e', `${sha}^{commit}`) === undefined) return undefined;
+  if (tryGit(repo, 'merge-base', '--is-ancestor', sha, target) !== undefined) return sha;
+  const cherry = tryGit(repo, 'cherry', target, sha)?.split('\n').filter(Boolean);
+  if (!cherry?.length || cherry.some(line => !line.startsWith('- '))) return undefined;
+  try {
+    const mine = gitOut(repo, ['patch-id', '--stable'], gitOut(repo, ['show', sha])).split(/\s+/)[0];
+    for (const line of gitOut(repo, ['patch-id', '--stable'], gitOut(repo, ['log', '-p', '--no-merges', target, `^${sha}`])).split('\n')) {
+      const [id, commit] = line.split(/\s+/);
+      if (id === mine && commit) return commit;
+    }
+  } catch { /* the patch scan is best-effort: no match means not contained */ }
+  return undefined;
 }

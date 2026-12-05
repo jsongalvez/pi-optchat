@@ -38,7 +38,7 @@ export type Command =
   | { type: 'todo'; text: string; task?: string }
   | { type: 'resolve'; todo: string; note: string }
   | { type: 'escalate'; text: string; task?: string }
-  | { type: 'landed'; task: string; sha: string }
+  | { type: 'landed'; task: string; sha: string; reason?: string }
   | { type: 'message'; task: string; attempt: number; text: string }
   | { type: 'guide'; task: string; text: string }
   | { type: 'notice'; text: string; task?: string };
@@ -309,7 +309,8 @@ export function plan(state: BoardState, actor: Actor, cmd: Command, at: string, 
       if (!task || task.state !== 'accepted') return no(`Task ${cmd.task} is not accepted.`);
       if (task.landed) return no(`Task ${task.id} already landed at ${task.landed}.`);
       if (!/^[0-9a-f]{40}$/.test(cmd.sha)) return no('Landing needs the full sha.');
-      return ok(() => { task.landed = cmd.sha; });
+      if (actor !== 'system' && !text(cmd.reason, 4000)) return no('Marking a task landed by hand needs a recorded reason.');
+      return ok(() => { task.landed = cmd.sha; if (cmd.reason) task.landedReason = cmd.reason; });
     }
   }
   return no(`Unknown command ${(cmd as { type: string }).type}.`);
