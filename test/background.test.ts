@@ -9,7 +9,7 @@ import optchat from '../src/index.ts';
 import { createProfile, loadConfig, profilePath, saveConfig } from '../src/profiles.ts';
 import { COMPACT } from '../src/core/prompts.ts';
 import { Children } from '../src/agents.ts';
-import { Background, duration, tail } from '../src/background.ts';
+import { Background, duration, parseTestSummary, tail } from '../src/background.ts';
 import { Memory } from '../src/memory.ts';
 import { alive } from '../src/runs.ts';
 import { reportParts } from '../src/report-message.ts';
@@ -55,7 +55,7 @@ test('background returns at once and the exit report, with the log\'s tail, reac
     assert.deepEqual(reports, [], 'nothing is reported while it runs');
     writeFileSync(gate, '');
     await until(() => reports.length === 1);
-    assert.match(reports[0], new RegExp(`^\\[${job.id}\\] Translation campaign exited 3 after \\d+s\\. Log ${job.log.replace(/[.\\]/g, '\\$&')}, last ~40 lines:\nline one\ncampaign done$`));
+    assert.match(reports[0], new RegExp(`^\\[${job.id}\\] Translation campaign exited 3 after \\d+s\\. Log ${job.log.replace(/[.\\]/g, '\\$&')}, last ~40 lines:\n\\[${job.id}\\] starting [^\\n]*\nline one\ncampaign done$`));
     assert.equal(reportParts(reports[0]).label, `background ${job.id} · exit report`);
     assert.deepEqual(children.background.running, [], 'a delivered command is forgotten');
     assert.ok(!existsSync(join(dir, 'runs', 'background', `${job.id}.json`)), 'its record is removed once delivered');
@@ -134,6 +134,35 @@ test('a killed command reports that it ended without an exit code; tails and dur
     assert.equal(tail(join(dir, 'long.log')).split('\n').length, 41, '40 lines after an ellipsis');
     assert.equal(duration(3 * 3600_000 + 12 * 60_000), '3h 12m');
     assert.equal(duration(65_000), '1m 5s');
+  } finally { background.close(); removeDir(dir); }
+});
+
+test('a test run exiting 0 with failing tests reports the failure, not a false done; a missing summary is unverified and a codeless death still leaves its log header (AM-7)', posix, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-bg-result-'));
+  const texts: string[] = [];
+  const background = new Background(dir, async (_job, text) => { texts.push(text); }, error => { throw new Error(error); }, 20);
+  try {
+    // The false 'done': shell wording after the tests (`echo`-style trailing work, exit 0) decides the exit code, while the summary in the log says 2 tests failed. The report must carry both, and flag the contradiction.
+    const masked = background.start({ command: "printf 'ℹ pass 3\\nℹ fail 2\\ndone\\n'; exit 0", cwd: dir, title: 'npm test and push' });
+    await until(() => texts.length === 1);
+    assert.match(texts[0], /exited 0 after/);
+    assert.match(texts[0], /\(tests: pass 3, fail 2 — TESTS FAILED despite exit 0\)/);
+    assert.ok(readFileSync(masked.log, 'utf8').startsWith(`[${masked.id}] starting `), 'the log header is written before the command runs');
+    // A test-named run with no summary at all: exit 0 must not read as passed.
+    background.start({ command: 'echo tests ran somehow; exit 0', cwd: dir, title: 'npm test' });
+    await until(() => texts.length === 2);
+    assert.match(texts[1], /exited 0 after/);
+    assert.match(texts[1], /\(no node test summary in log — test result unverified\)/);
+    // The parser behind both reports: node's per-file lines sum (one direct run over many files), this repo's aggregated line is the total, and no summary is undefined — never a silent 0.
+    assert.deepEqual(parseTestSummary('ℹ pass 9\nℹ fail 1\nnoise\nℹ pass 4\nℹ fail 0\n'), { pass: 13, fail: 1 });
+    assert.deepEqual(parseTestSummary('…\n12 files, 503 tests pass, 0 fail, 1 skipped; 0 files failed\n'), { pass: 503, fail: 0 });
+    assert.equal(parseTestSummary('done\n'), undefined);
+    // Codeless death before any output: the report's log tail is the header written at start — what was run, where — not '(empty)'.
+    const killed = background.start({ command: 'sleep 30', cwd: dir });
+    process.kill(-killed.pid, 'SIGTERM');
+    await until(() => texts.length === 3);
+    assert.match(texts[2], /ended without an exit code/);
+    assert.ok(texts[2].includes(`[${killed.id}] starting `) && texts[2].includes(`cwd=${dir}`) && texts[2].includes('command=sleep 30'), 'a codeless death still shows what was running');
   } finally { background.close(); removeDir(dir); }
 });
 
