@@ -19,7 +19,9 @@ export function resolveDestination(spec: { path: string; branch?: string; remote
     if (!remotes.includes(spec.remote)) throw new BoardRefusal(`${path} has no remote ${spec.remote}.`);
     return { path: spec.path, branch, remote: spec.remote };
   }
-  const remote = tryGit(path, 'config', `branch.${branch}.remote`), merge = tryGit(path, 'config', `branch.${branch}.merge`)?.replace(/^refs\/heads\//, '');
+  const remote = tryGit(path, 'config', `branch.${branch}.remote`), merges = (tryGit(path, 'config', '--get-all', `branch.${branch}.merge`) ?? '').split('\n').filter(Boolean);
+  if (merges.length > 1) throw new BoardRefusal(`Branch ${branch} of ${path} has several upstream branches configured (${merges.join(', ')}), so its landing destination is ambiguous; name it.`);
+  const merge = merges[0]?.replace(/^refs\/heads\//, '');
   if (!remote || remote === '.' || !merge) throw new BoardRefusal(`Branch ${branch} of ${path} tracks no upstream, so its landing destination is unknown; name the remote or set the upstream.`);
   if (!remotes.includes(remote)) throw new BoardRefusal(`Branch ${branch} of ${path} tracks ${remote}, which is not a configured remote.`);
   if (merge !== branch) throw new BoardRefusal(`Branch ${branch} of ${path} tracks ${remote}/${merge}, a different branch name; the landing destination is ambiguous, so name it.`);

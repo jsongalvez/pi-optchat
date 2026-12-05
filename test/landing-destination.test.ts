@@ -33,6 +33,10 @@ test('a push-bound task without a destination is filled from the tracked upstrea
   await n.create('t2', { remote: 'origin' }); // a named destination needs no upstream
   assert.equal(n.board.state.tasks.get('t2')!.repo!.remote, 'origin');
   assert.match(await n.create('t3', { remote: 'nowhere' }), /Refused: .*no remote nowhere/);
+  const m = world(['build', 'push'], true); // several merge values: git @{upstream} says origin/other, a bare read would say local
+  sh(m.source, 'git branch -m local && git config branch.local.remote origin && git config --unset-all branch.local.merge; git config --add branch.local.merge refs/heads/other && git config --add branch.local.merge refs/heads/local');
+  assert.match(await m.create('t1'), /Refused: .*several upstream branches/);
+  assert.equal(m.board.state.tasks.size, 0);
   const b = world(['build'], false); // not push-bound: unchanged
   await b.create('t1');
   assert.equal(b.board.state.tasks.get('t1')!.repo!.remote, undefined);
