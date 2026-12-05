@@ -31,7 +31,7 @@ import { pendingImport, prepareImport, runImport, discardImport } from './import
 import { chooseImport, showProgress } from './import/ui.ts';
 import { drainAgyQueue } from './import/agy-queue.ts';
 import { UsageLedger } from './usage.ts';
-import { agentLabel, oneLine, showInspector, type InspectorPage } from './inspector.ts';
+import { agentLabel, inspectorShowing, oneLine, showInspector, type InspectorPage } from './inspector.ts';
 import { showAgentView } from './agent-view.ts';
 import { inspectorShortcut, mountNavigation } from './navigation.ts';
 import { joinHeadless, serveWindows } from './window-bridge.ts';
@@ -47,7 +47,7 @@ import { randomUUID } from 'node:crypto';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { boardDirectory } from './board/board.ts';
 import { leadTool } from './board/tools.ts';
-import { showBoard } from './board/view.ts';
+import { boardLines, liveActivity, mountSwarmRow, showBoard } from './board/view.ts';
 import { readSettings, relayChoice } from './board/settings.ts';
 import { Workspaces } from './board/workspace.ts';
 
@@ -347,7 +347,11 @@ export default function optchat(pi: ExtensionAPI) {
       rememberProfile(name);
       active = { name, session: sessionId, dir, config, memory, inbox, children, usage, swarm, unlock }; fault = undefined; idle = () => ctx.isIdle();
       await restoreMain(ctx, active);
-      if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
+      if (ctx.mode === 'tui') {
+        const nav = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
+        const row = mountSwarmRow(ctx, { board: () => swarm.opened, changed: redraw => children.subscribe(redraw), hidden: inspectorShowing, key: SWARM_KEY });
+        unmountNavigation = () => { nav(); row(); };
+      }
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
       if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !importing && !pendingImport(dir), deliverReport, patch => configure(ctx, patch));
       untitle = children.subscribe(() => showTitle(ctx)); showTitle(ctx);
@@ -756,9 +760,10 @@ export default function optchat(pi: ExtensionAPI) {
   const openBoard = async (ctx: ExtensionContext) => {
     try {
       const a = required();
-      if (ctx.mode !== 'tui') throw new Error('The swarm board view requires interactive Pi; use the swarm tool or scripts/swarm-status.ts.');
       const board = a.swarm.open();
-      await showBoard(ctx, { view: () => a.swarm.view(), subscribe: redraw => board.subscribe(() => redraw()) });
+      // Without the full screen, the same lines as text (finished included, as there is no key to show them).
+      if (ctx.mode !== 'tui') { ctx.ui.notify(boardLines(a.swarm.view(), { width: 120, showFinished: true }).join('\n'), 'info'); return; }
+      await showBoard(ctx, { view: () => a.swarm.view(), subscribe: redraw => board.subscribe(() => redraw()), activity: run => liveActivity(a.children.live(run)) });
     } catch (error) { ctx.ui.notify(errorText(error), 'error'); }
   };
   pi.registerShortcut(SWARM_KEY, { description: 'Swarm board: who owes what, problems first', handler: ctx => openBoard(ctx) });

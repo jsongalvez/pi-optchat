@@ -107,10 +107,14 @@ export class Spend {
     if (!this.settings().quotaCommand) return 'quota not metered (no quota command set)';
     const q = this.quotaReading();
     if (!q) return 'quota reading unavailable';
-    if (q.percent !== undefined) return `quota ${q.percent}% at ${q.at}`;
-    const by = new Map<string, number>();
-    for (const [k, p] of Object.entries(q.windows)) { const service = k.split('.')[0]; by.set(service, Math.max(p, by.get(service) ?? -Infinity)); }
-    return `quota ${[...by].map(([service, p]) => `${service} ${p}%`).join(', ')} at ${q.at}`;
+    if (q.percent !== undefined) return `quota ${q.percent}% · read ${q.at.slice(11, 16)}`;
+    // Each service with each of its windows, short: 'claude 5h 0% wk 17% · plus 5h 36% wk 20%'.
+    const by = new Map<string, string[]>(), short: Record<string, string> = { five_hour: '5h', weekly: 'wk', monthly: 'mo', daily: 'day' };
+    for (const [k, p] of Object.entries(q.windows)) {
+      const [service, window = ''] = k.split('.');
+      by.set(service, [...by.get(service) ?? [], `${short[window] ?? window} ${Math.round(p)}%`]);
+    }
+    return `${[...by].map(([service, w]) => `${service} ${w.join(' ')}`).join(' · ')} · read ${q.at.slice(11, 16)}`;
   }
 }
 
