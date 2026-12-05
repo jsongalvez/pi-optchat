@@ -28,7 +28,7 @@
     "check": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "prepack": "npm run build",
-    "test": "tsx --import ./test/support.ts --test test/*.test.ts",
+    "test": "tsx scripts/test.ts",
     "test:live": "tsx test/live.ts",
     "loads": "tsx scripts/loads.ts"
   },

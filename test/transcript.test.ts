@@ -456,7 +456,7 @@ async function waitForSummaries(failure: string | undefined, shown: (working: (s
         if (compression && failure) {
           reply.stopReason = 'error'; reply.errorMessage = failure;
           // Fail only once the turn is waiting, so the message has to change while it is shown.
-          const fail = () => working.at(-1) === 'Waiting for OptChat summaries…' ? (stream.push({ type: 'error', reason: 'error', error: reply }), stream.end()) : options?.signal?.aborted || setTimeout(fail, 10);
+          const fail = () => working.at(-1)?.startsWith('Waiting for OptChat summaries…') ? (stream.push({ type: 'error', reason: 'error', error: reply }), stream.end()) : options?.signal?.aborted || setTimeout(fail, 10);
           fail();
         } else if (compression) {
           reply.stopReason = 'aborted'; reply.errorMessage = 'closed';
@@ -489,15 +489,15 @@ async function waitForSummaries(failure: string | undefined, shown: (working: (s
 }
 
 test('an aborted wait for summaries clears the working message', async () => {
-  const { seen, working } = await waitForSummaries(undefined, w => w.includes('Waiting for OptChat summaries…'));
-  assert.deepEqual(seen, ['Waiting for OptChat summaries…'], 'the second turn waits for summaries');
+  const { seen, working } = await waitForSummaries(undefined, w => w.some(m => m?.startsWith('Waiting for OptChat summaries…')));
+  assert.equal(seen.length, 1); assert.match(seen[0]!, /^Waiting for OptChat summaries…( \d+\/\d+)?$/, 'the second turn waits for summaries');
   assert.equal(working.at(-1), undefined, 'the message is cleared although the wait threw');
   assert.equal(working.length, 2);
 });
 
 test('a failing summarizer says why the turn is waiting, then the turn goes on without the missing summary', async () => {
   const { seen, asked } = await waitForSummaries('No API key for anthropic', (_, asked) => asked.length > 1);
-  assert.deepEqual(seen.slice(0, 2), ['Waiting for OptChat summaries…', 'Waiting for OptChat summaries… failing: No API key for anthropic (see /optchat model)']);
+  assert.deepEqual(seen.slice(0, 2), ['Waiting for OptChat summaries… 1/3', 'Waiting for OptChat summaries… 1/3 failing: No API key for anthropic (see /optchat model)']);
   assert.equal(seen.at(-1), undefined, 'the message is cleared once the wait gives up');
   assert.match(asked.at(-1)!, /not summarized yet: zoom it\)[\s\S]*Second question\./);
 });
