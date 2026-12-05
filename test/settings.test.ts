@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createAssistantMessageEventStream, type AssistantMessage, type Context } from '@earendil-works/pi-ai';
@@ -211,7 +211,7 @@ test('the settings page saves a valid number and explains an invalid one', () =>
     const type = (...keys: string[]) => { for (const key of keys) page.handleInput(key); };
     assert.match(page.render(100).join('\n'), /Subagent levels\s+1  default\n/);
     assert.match(page.render(100).join('\n'), /claude-haiku-4-5 · low  default claude-sonnet-5-5 · medium/, 'a changed model shows its default too');
-    type('\x1b[B', '\x1b[B', '\r'); // down to Subagent levels, open it
+    type('\x1b[B', '\x1b[B', '\x1b[B', '\r'); // down past the model rows to Subagent levels, open it
     type('0', '\r');
     assert.match(page.render(100).join('\n'), /must be a whole number of 1 or more/);
     type('\x7f', 'x', '\r');
@@ -248,7 +248,7 @@ test('turning Previous exchange off also reaches a turn that a subagent report s
     const custom = (async (factory: (tui: unknown, theme: Theme, keys: unknown, done: (result: undefined) => void) => Component) => {
       let closed = false;
       const page = factory({ requestRender: () => {} }, plain, {}, () => { closed = true; });
-      for (const key of ['\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', ' ', '\x1b']) page.handleInput?.(key);
+      for (const key of ['\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', ' ', '\x1b']) page.handleInput?.(key);
       assert.ok(closed);
     }) as unknown as ExtensionUIContext['custom'];
     await session.bindExtensions({ uiContext: { ...session.extensionRunner.getUIContext(), custom }, mode: 'tui' });
@@ -292,7 +292,7 @@ test('Memory search turned on and off in /optchat settings adds and removes the 
     // The settings page, driven by keys: down to Memory search, toggle it, close.
     const custom = (async (factory: (tui: unknown, theme: Theme, keys: unknown, done: (result: undefined) => void) => Component) => {
       const page = factory({ requestRender: () => {} }, plain, {}, () => {});
-      for (const key of ['\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', ' ', '\x1b']) page.handleInput?.(key);
+      for (const key of ['\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', ' ', '\x1b']) page.handleInput?.(key);
     }) as unknown as ExtensionUIContext['custom'];
     await session.bindExtensions({ uiContext: { ...session.extensionRunner.getUIContext(), custom }, mode: 'tui' });
     // Pi declares the tools on the leading system message, next to the prompt.
@@ -314,6 +314,23 @@ test('Memory search turned on and off in /optchat settings adds and removes the 
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
     removeDir(dir);
   }
+});
+
+// Guards the swarm's settings file: saving the orchestrator model must not drop its spend cap, quota or other keys.
+test('saving the orchestrator model keeps every other key in swarm/settings.json', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-page-'));
+  try {
+    const config: ProfileConfig = { ...defaults };
+    saveConfig(dir, config);
+    mkdirSync(join(dir, 'swarm'));
+    const other = { capUsd: 5, quotaStopPercent: 80, repos: { '/r': { test: 'npm test' } } };
+    writeFileSync(join(dir, 'swarm', 'settings.json'), JSON.stringify(other));
+    const page = settingsPage(plain, { profile: 'demo', config, dir, models: [{ name: 'anthropic/claude-sonnet-5-5', thinking: ['low', 'medium'] }] }, () => {});
+    assert.match(page.render(120).join('\n'), /Orchestrator model\s+default: newest Opus · medium/);
+    for (const key of ['\x1b[B', '\x1b[B', '\r', '\r', '\x1b[A', '\r']) page.handleInput(key); // open it, the only model, low
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'swarm', 'settings.json'), 'utf8')), { ...other, relay: { model: 'anthropic/claude-sonnet-5-5', thinking: 'low' } });
+    assert.deepEqual(config, defaults, 'the profile config gets no second copy');
+  } finally { removeDir(dir); }
 });
 
 test('the thinking step offers only levels the model takes, so Sonnet 5.5 has no "off" that would run at high effort', () => {

@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
 import { record } from '../core/cache.ts';
+import { atomicWrite } from '../store.ts';
 import type { RepoCommands } from './workspace.ts';
 
 export interface SwarmSettings {
@@ -44,6 +45,14 @@ export function readSettings(boardDir: string): SwarmSettings {
     if (typeof v !== expected || v === null) throw new Error(`${file}: ${k} must be a ${expected}.`);
   }
   return { ...DEFAULTS, ...saved } as SwarmSettings;
+}
+
+/** Sets the relay's model in settings.json, keeping every other key; creates the file if missing. A damaged file is refused, not overwritten. */
+export function saveRelay(boardDir: string, relay: { model: string; thinking: string }) {
+  readSettings(boardDir);
+  const file = join(boardDir, 'settings.json');
+  const saved = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown> : {};
+  atomicWrite(file, `${JSON.stringify({ ...saved, relay }, null, 2)}\n`);
 }
 
 /** The relay's model choice: the setting, else the newest Opus with auth, at medium; else the profile's subagent default. */

@@ -727,11 +727,11 @@ export default function optchat(pi: ExtensionAPI) {
     }
     applyConfig(a.dir, a.config, patch);
   };
-  const pickModel = async (ctx: ExtensionContext, role: 'compactor' | 'subagent') => {
+  const pickModel = async (ctx: ExtensionContext, role: 'compactor' | 'subagent' | 'relay') => {
     const a = required();
     if (ctx.mode !== 'tui') throw new Error('Choosing a model requires interactive Pi or optchat-app.');
     const choice = await showModelPicker(ctx, role, settingsOptions(ctx, a));
-    if (choice) ctx.ui.notify(`${role}: ${choice.provider}/${choice.model} (${choice.thinking}); applies to new calls.`, 'info');
+    if (choice) ctx.ui.notify(`${role === 'relay' ? 'orchestrator' : role}: ${choice.provider}/${choice.model} (${choice.thinking}); applies to new calls.`, 'info');
   };
   const inspect = async (ctx: ExtensionContext, page: InspectorPage) => {
     if (inspectorController) return;
@@ -838,6 +838,7 @@ export default function optchat(pi: ExtensionAPI) {
     if (action === 'model') return pickModel(ctx, 'compactor');
     if (action === 'agents model') return pickModel(ctx, 'subagent');
     if (action === 'agents' || action === 'usage' || action === 'activity') return inspect(ctx, action);
+    if (action === 'swarm model') return pickModel(ctx, 'relay');
     if (action === 'swarm') return openBoard(ctx);
     if (action === 'instructions') {
       const a = required();
@@ -866,7 +867,7 @@ export default function optchat(pi: ExtensionAPI) {
     try { await open.tell(args); } catch (error) { ctx.ui.notify(errorText(error), 'error'); }
   } });
   pi.registerCommand('optchat', { description: 'OptChat profiles, settings, models, agents, instructions, memory browser, and imports',
-    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'swarm', 'instructions', 'browse', 'import'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
+    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'swarm', 'swarm model', 'instructions', 'browse', 'import'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
     handler: async (args, ctx) => { try { await command(args, ctx); } catch (error) { ctx.ui.notify(errorText(error), 'error'); } },
   });
 }

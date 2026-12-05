@@ -3,16 +3,28 @@ import { DynamicBorder, type ExtensionContext, type Theme } from '@earendil-work
 import { applyConfig, defaults, THINKING, type ModelChoice, type ProfileConfig } from './profiles.ts';
 import { invalid, isNumberKey, percent, SETTING_KEYS, SETTINGS, type NumberKey, type SettingKey } from './settings.ts';
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
+import { boardDirectory } from './board/board.ts';
+import { readSettings, saveRelay } from './board/settings.ts';
 
-type Role = 'compactor' | 'subagent';
+type Role = 'compactor' | 'subagent' | 'relay';
 const ROLES: Record<Role, { label: string; description: string; applies: string }> = {
   compactor: { label: 'Compactor model', description: 'Writes memory summaries, imports and fallback handoffs. Shortcut: /optchat model.', applies: 'Applies to the next summary.' },
   subagent: { label: 'Subagent model', description: 'Runs every subagent. Shortcut: /optchat agents model.', applies: 'Applies to new subagents.' },
+  relay: { label: 'Orchestrator model', description: 'Runs the swarm orchestrator (relay); saved as relay in swarm/settings.json. Shortcut: /optchat swarm model.', applies: 'Applies to the next orchestrator run.' },
 };
+const RELAY_DEFAULT = 'newest Opus · medium';
+/** The orchestrator's saved model (swarm/settings.json is its one home), or undefined for its default; throws on a damaged file. */
+function relayCurrent(dir: string): ModelChoice | undefined {
+  const relay = readSettings(boardDirectory(dir)).relay;
+  if (!relay) return undefined;
+  const slash = relay.model.indexOf('/');
+  return { provider: relay.model.slice(0, slash), model: relay.model.slice(slash + 1), thinking: relay.thinking as ModelChoice['thinking'] };
+}
+const relayValue = (theme: Theme, choice: ModelChoice | undefined) => choice ? `${showModel(choice)}${theme.fg('dim', `  default ${RELAY_DEFAULT}`)}` : `default: ${RELAY_DEFAULT}`;
 const modelName = (choice: ModelChoice) => `${choice.provider}/${choice.model}`;
 export const showModel = (choice: ModelChoice) => `${modelName(choice)} · ${choice.thinking}`;
 /** The value column: the model, then whether it is the default (shown short, without its provider). */
-const modelValue = (theme: Theme, role: Role, choice: ModelChoice) => `${showModel(choice)}${theme.fg('dim', showModel(choice) === showModel(defaults[role])
+const modelValue = (theme: Theme, role: Exclude<Role, 'relay'>, choice: ModelChoice) => `${showModel(choice)}${theme.fg('dim', showModel(choice) === showModel(defaults[role])
   ? '  default' : `  default ${defaults[role].model} · ${defaults[role].thinking}`)}`;
 const show = (key: SettingKey, value: number | boolean) => {
   const spec = SETTINGS[key];
@@ -70,23 +82,23 @@ class NumberStep extends Container {
 /** Model first (type to filter), then thinking level; Esc goes back a step. */
 class ModelStep extends Container {
   private active: { handleInput(data: string): void } = { handleInput: () => {} };
-  constructor(private readonly theme: Theme, private readonly role: Role, private readonly models: Options['models'], private readonly current: ModelChoice,
+  constructor(private readonly theme: Theme, private readonly role: Role, private readonly models: Options['models'], private readonly current: ModelChoice | undefined,
     private readonly submit: (choice: ModelChoice) => string | undefined, private readonly cancel: () => void) {
     super();
     this.pickModel();
   }
   private pickModel() {
     const { theme, current } = this, filter = new Input();
-    const items: SelectItem[] = this.models.map(({ name }) => ({ value: name, label: name, description: name === modelName(current) ? 'current' : undefined }));
+    const items: SelectItem[] = this.models.map(({ name }) => ({ value: name, label: name, description: current && name === modelName(current) ? 'current' : undefined }));
     let list = new SelectList(items, 10, listTheme(theme));
     const build = () => {
       list = new SelectList(filter.getValue() ? fuzzyFilter(items, filter.getValue(), i => i.value) : items, 10, listTheme(theme));
       list.onSelect = item => this.pickThinking(item.value); list.onCancel = this.cancel;
       return list;
     };
-    build(); list.setSelectedIndex(Math.max(0, this.models.findIndex(m => m.name === modelName(current))));
+    build(); list.setSelectedIndex(Math.max(0, this.models.findIndex(m => current && m.name === modelName(current))));
     filter.focused = true;
-    const box = step(theme, ROLES[this.role].label, `${ROLES[this.role].description} Now ${showModel(current)}.`, filter, 'Type to filter · Enter to choose · Esc to go back', [new Spacer(1), list]);
+    const box = step(theme, ROLES[this.role].label, `${ROLES[this.role].description} Now ${current ? showModel(current) : `default (${RELAY_DEFAULT})`}.`, filter, 'Type to filter · Enter to choose · Esc to go back', [new Spacer(1), list]);
     this.show(box, data => {
       const keys = getKeybindings();
       if ((['tui.select.up', 'tui.select.down', 'tui.select.confirm', 'tui.select.cancel'] as const).some(k => keys.matches(data, k))) return list.handleInput(data);
@@ -98,7 +110,7 @@ class ModelStep extends Container {
     const { theme, current } = this, error = new Text('', 0, 0);
     const levels = this.models.find(m => m.name === model)?.thinking ?? THINKING;
     const list = new SelectList(levels.map(value => ({ value, label: value })), levels.length, listTheme(theme));
-    list.setSelectedIndex(Math.max(0, levels.indexOf(current.thinking)));
+    list.setSelectedIndex(Math.max(0, levels.indexOf(current?.thinking ?? 'medium')));
     list.onCancel = () => this.pickModel();
     list.onSelect = item => {
       const thinking = levels.find(level => level === item.value);
@@ -118,6 +130,14 @@ function update(o: Options, patch: Partial<ProfileConfig>) {
   catch (error) { return `Could not save: ${error instanceof Error ? error.message : String(error)}`; }
   return undefined;
 }
+/** Saves one role's model where it lives: the profile config, or for the orchestrator swarm/settings.json. */
+function saveModel(o: Options, role: Role, choice: ModelChoice) {
+  if (role !== 'relay') return update(o, { [role]: choice });
+  try { saveRelay(boardDirectory(o.dir), { model: modelName(choice), thinking: choice.thinking }); }
+  catch (error) { return `Could not save: ${error instanceof Error ? error.message : String(error)}`; }
+  return undefined;
+}
+const currentModel = (o: Options, role: Role) => role === 'relay' ? relayCurrent(o.dir) : o.config[role];
 /** Bordered, titled like Pi's own dialogs. */
 export function frame(theme: Theme, title: string, profile: string | undefined, body: Component[]) {
   const page = new Container();
@@ -148,6 +168,19 @@ export function settingsPage(theme: Theme, o: Options, close: () => void, redraw
       }, () => done()),
     };
   });
+  const relay: SettingItem = (() => {
+    const { label, description, applies } = ROLES.relay;
+    let current: ModelChoice | undefined, problem: string | undefined;
+    try { current = relayCurrent(o.dir); } catch (error) { problem = error instanceof Error ? error.message : String(error); }
+    return { id: 'relay', label, description: `${description} Default ${RELAY_DEFAULT}, else the subagent default. ${applies}`,
+      currentValue: problem ? theme.fg('error', `unreadable: ${problem}`) : relayValue(theme, current),
+      submenu: (_value, done) => new ModelStep(theme, 'relay', o.models, current, choice => {
+        const failed = saveModel(o, 'relay', choice);
+        if (!failed) { current = choice; notice.setText(theme.fg('success', `Saved ${label.toLowerCase()} ${showModel(choice)}. `) + theme.fg('muted', applies)); done(relayValue(theme, choice)); }
+        return failed;
+      }, () => done()) };
+  })();
+  models.push(relay);
   const settings = SETTING_KEYS.map((key): SettingItem => {
     const spec = SETTINGS[key], base = { id: key, label: spec.label, description: `${spec.description} ${spec.applies}` };
     if (isNumberKey(key)) return { ...base, currentValue: value(key, config[key]),
@@ -178,8 +211,8 @@ export function settingsPage(theme: Theme, o: Options, close: () => void, redraw
 
 /** Just the settings page's model step, for /optchat model and /optchat agents model: closes with the saved choice, or nothing on Esc. */
 export function modelPicker(theme: Theme, role: Role, o: Options, close: (choice?: ModelChoice) => void, redraw = () => {}) {
-  const step = new ModelStep(theme, role, o.models, o.config[role], choice => {
-    const problem = update(o, { [role]: choice });
+  const step = new ModelStep(theme, role, o.models, currentModel(o, role), choice => {
+    const problem = saveModel(o, role, choice);
     if (!problem) close(choice);
     return problem;
   }, () => close());

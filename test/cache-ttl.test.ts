@@ -101,8 +101,8 @@ test('the settings page lists the 1-hour cache and saves it on', () => {
     saveConfig(dir, config);  // a profile always has its config.json
     const page = settingsPage(plain, { profile: 'demo', config, models: [{ name: 'anthropic/claude-sonnet-5-5', thinking: ['low', 'medium'] }], dir }, () => {});
     assert.match(page.render(120).join('\n'), /1-hour cache\s+off  default\n/);
-    // Down past the two model rows and the ten settings above it, then toggle it.
-    for (let i = 0; i < 12; i++) page.handleInput('\x1b[B');
+    // Down past the three model rows and the ten settings above it, then toggle it.
+    for (let i = 0; i < 13; i++) page.handleInput('\x1b[B');
     page.handleInput(' ');
     assert.equal(config.cacheTtl, true);
     assert.equal(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')).cacheTtl, true);
