@@ -327,7 +327,7 @@ export default function optchat(pi: ExtensionAPI) {
       // The swarm board (src/board): its runs report to it, never here; this chat gets only escalations and owner to-dos.
       const swarm: Swarm = new Swarm({ profileDirectory: dir, children: () => children, lead: text => deliverReport(text, { once: true }),
         userSaid: words => children.gate.userSaid(words), cwd: () => config.project && existsSync(config.project) ? config.project : ctx.cwd,
-        relayModel: () => relayChoice(boardDirectory(dir), ctx.modelRegistry), warn: text => ctx.ui.notify(`Swarm: ${text}`, 'warning'),
+        relayModel: () => relayChoice(boardDirectory(dir), ctx.modelRegistry), subagentProvider: () => config.subagent.provider, warn: text => ctx.ui.notify(`Swarm: ${text}`, 'warning'),
         // The relay's summaries count toward the swarm's spend (metered; admission, not the per-request gate, limits them).
         compress: createCompressor(ctx.modelRegistry, () => config.compactor, { onUsage: message => usage.add({ id: randomUUID(), date: new Date().toISOString(), role: 'compactor', session: sessionId,
           runId: RELAY_MEMORY, provider: message.provider, model: message.model, usage: message.usage }), accepted: () => config.summaryAcceptBytes }),

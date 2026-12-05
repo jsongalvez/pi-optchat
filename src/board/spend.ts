@@ -4,8 +4,8 @@
  * those are unmetered and shown as such. Pi's before_provider_request is not used: Pi swallows a handler's throw there and sends
  * the request anyway.
  * Cost is Pi's normalized public API price per request (the model's price table), not a bill; a request with tokens but no
- * price counts as unpriced, never as zero. Shared subscription quota is one reading for the whole account, shown beside the
- * swarm, never split across tasks. */
+ * price counts as unpriced, never as zero. Shared subscription quota is one reading per subscription service, shown beside the
+ * swarm, never split across tasks; a run is gated by its own model's service only. */
 import { execFileSync } from 'node:child_process';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import type { UsageEntry } from '../usage.ts';
@@ -19,16 +19,29 @@ export type Block = { reason: Extract<BlockReason, 'quota' | 'disk' | 'spend_cap
 export interface Spent { usd: number; tokens: number; cacheRead: number; unknown: number }
 const zero = (): Spent => ({ usd: 0, tokens: 0, cacheRead: 0, unknown: 0 });
 
-/** A quota reading: the highest percent used across the account's windows, and when it was taken. */
-export interface QuotaReading { percent: number; at: string }
+/** A quota reading and when it was taken: either one plain percent for everything, or each window's percent by
+ * '<service>.<window>' (a service is a subscription, such as claude; settings.quotaServices maps a model provider to it). */
+export type QuotaReading = { at: string } & ({ percent: number; windows?: undefined } | { percent?: undefined; windows: Record<string, number> });
 /** Runs the quota command (it prints JSON with 'percent' or 'windows': { name: { percent } }, and 'ts'); undefined if unreadable. */
 export function readQuota(command: string): QuotaReading | undefined {
   try {
     const data = JSON.parse(execFileSync('bash', ['-c', command], { encoding: 'utf8', timeout: 10_000 }));
-    const windows: number[] = typeof data.percent === 'number' ? [data.percent] : Object.values(data.windows ?? {}).map((w: any) => w?.percent).filter((p: unknown) => typeof p === 'number');
-    if (!windows.length || typeof data.ts !== 'string' || !Number.isFinite(Date.parse(data.ts))) return undefined;
-    return { percent: Math.max(...windows), at: data.ts };
+    if (typeof data.ts !== 'string' || !Number.isFinite(Date.parse(data.ts))) return undefined;
+    if (typeof data.percent === 'number') return { percent: data.percent, at: data.ts };
+    const windows = Object.fromEntries(Object.entries(data.windows ?? {}).map(([k, w]: [string, any]) => [k, w?.percent]).filter(([, p]) => typeof p === 'number'));
+    return Object.keys(windows).length ? { windows, at: data.ts } : undefined;
   } catch { return undefined; }
+}
+/** The provider of a model named as provider/id. */
+export const providerOf = (model: string | undefined) => model?.includes('/') ? model.slice(0, model.indexOf('/')) : undefined;
+/** The quota percent that gates a run of this provider: a plain reading's percent, else the highest window of the provider's own
+ * service; a provider with no service, or a service with no window in the reading, is unreadable, never unmetered. */
+function quotaFor(q: QuotaReading, provider: string | undefined, services: Record<string, string>): { percent: number; service?: string } | { unreadable: string } {
+  if (q.percent !== undefined) return { percent: q.percent };
+  const service = provider ? services[provider] : undefined;
+  if (!service) return { unreadable: `No quota service is set for provider ${provider ?? '(unknown)'} (setting quotaServices).` };
+  const own = Object.entries(q.windows).filter(([k]) => k.split('.')[0] === service).map(([, p]) => p);
+  return own.length ? { percent: Math.max(...own), service } : { unreadable: `The quota reading has no window for ${service} (provider ${provider}).` };
 }
 
 export class Spend {
@@ -60,7 +73,7 @@ export class Spend {
     return this.quota.reading;
   }
   /** Why a new run, or another request of a running one, may not go ahead now; undefined when it may. */
-  check(task: Task | undefined, { starting = false } = {}): Block | undefined {
+  check(task: Task | undefined, { starting = false, provider }: { starting?: boolean; provider?: string } = {}): Block | undefined {
     const s = this.settings();
     if (starting) for (const path of [s.cloneRoot, '/']) {
       const free = freeGb(path);
@@ -71,7 +84,9 @@ export class Spend {
       if (!q) return { reason: 'meter_unreadable', note: `The quota command gave no reading: ${s.quotaCommand}` };
       const age = (this.now() - Date.parse(q.at)) / 60_000;
       if (age > s.quotaMaxAgeMinutes) return { reason: 'meter_unreadable', note: `The newest quota reading is ${Math.round(age)} minutes old.` };
-      if (q.percent >= s.quotaStopPercent) return { reason: 'quota', note: `Subscription quota at ${q.percent}% (stop at ${s.quotaStopPercent}%).` };
+      const own = quotaFor(q, provider, s.quotaServices);
+      if ('unreadable' in own) return { reason: 'meter_unreadable', note: own.unreadable };
+      if (own.percent >= s.quotaStopPercent) return { reason: 'quota', note: `Subscription quota${own.service ? ` (${own.service})` : ''} at ${own.percent}% (stop at ${s.quotaStopPercent}%).` };
     }
     const spent = this.byTask();
     if (s.capUsd !== undefined) {
@@ -91,13 +106,17 @@ export class Spend {
   quotaText() {
     if (!this.settings().quotaCommand) return 'quota not metered (no quota command set)';
     const q = this.quotaReading();
-    return q ? `quota ${q.percent}% at ${q.at}` : 'quota reading unavailable';
+    if (!q) return 'quota reading unavailable';
+    if (q.percent !== undefined) return `quota ${q.percent}% at ${q.at}`;
+    const by = new Map<string, number>();
+    for (const [k, p] of Object.entries(q.windows)) { const service = k.split('.')[0]; by.set(service, Math.max(p, by.get(service) ?? -Infinity)); }
+    return `quota ${[...by].map(([service, p]) => `${service} ${p}%`).join(', ')} at ${q.at}`;
   }
 }
 
 const REQUESTS = new Set(['stream', 'streamSimple', 'streamDeferred']), CALLS = new Set(['complete', 'completeSimple', 'classify', 'generateImages']);
 /** A model runtime whose every request first asks 'denied'; a denied request ends as a model error and never goes out. */
-export function gatedRuntime<R extends object>(base: R, denied: () => string | undefined): R {
+export function gatedRuntime<R extends object>(base: R, denied: (model?: { provider?: string }) => string | undefined): R {
   const refusal = (model: { api?: string; provider?: string; id?: string } | undefined, why: string): AssistantMessage => ({ role: 'assistant', content: [], api: model?.api as never, provider: model?.provider ?? '',
     model: model?.id ?? '', stopReason: 'error', errorMessage: `Swarm limit: ${why}`, timestamp: Date.now(),
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
@@ -105,14 +124,14 @@ export function gatedRuntime<R extends object>(base: R, denied: () => string | u
     const value = Reflect.get(target, key, target);
     if (typeof value !== 'function') return value;
     if (typeof key === 'string' && REQUESTS.has(key)) return (model: never, ...rest: unknown[]) => {
-      const why = denied();
+      const why = denied(model);
       if (!why) return (value as Function).call(target, model, ...rest);
       const stream = createAssistantMessageEventStream(), message = refusal(model, why);
       queueMicrotask(() => { stream.push({ type: 'error', reason: 'error', error: message }); stream.end(); });
       return stream;
     };
     if (typeof key === 'string' && CALLS.has(key)) return (model: never, ...rest: unknown[]) => {
-      const why = denied();
+      const why = denied(model);
       return why ? Promise.reject(new Error(`Swarm limit: ${why}`)) : (value as Function).call(target, model, ...rest);
     };
     return value.bind(target);

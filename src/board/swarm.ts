@@ -20,7 +20,7 @@ import { leadTool, relayTool, reviewerTools, workerTools } from './tools.ts';
 import type { Delivery, Task } from './types.ts';
 import { RELAY_RULES, reviewerBrief, workerBrief } from './prompts.ts';
 import { readSettings } from './settings.ts';
-import { COVERAGE, gatedRuntime, Spend, type Block } from './spend.ts';
+import { COVERAGE, gatedRuntime, providerOf, Spend, type Block } from './spend.ts';
 import { Watchdog } from './watchdog.ts';
 import type { UsageEntry } from '../usage.ts';
 
@@ -36,6 +36,8 @@ export interface SwarmDeps {
   cwd: () => string;
   /** The relay's model, as a spawn task names it. */
   relayModel: () => { model?: string; thinking?: RunTask['thinking'] };
+  /** The provider of the profile's subagent model: what a run with no model set uses, for its quota service (spend.ts). */
+  subagentProvider?: () => string | undefined;
   warn: (text: string) => void;
   now?: () => Date;
   /** The profile's usage ledger: what board runs spent, by run (spend.ts). Without it nothing is metered. */
@@ -69,11 +71,15 @@ export class Swarm {
     const b = this.deps.children().history.records.get(run)?.board;
     return b ? b.task ?? RELAY_TASK : undefined;
   }
-  /** Why a new run may not start now (disk, quota, caps); undefined when it may. */
-  admit(task: Task | undefined, _role: BoardBinding['role']): Block | undefined { return this.spend?.check(task, { starting: true }); }
+  /** Why a new run may not start now (disk, its own model's quota, caps); undefined when it may. 'model' is the run's provider/id
+   * when the caller already chose it; else the role's model on the task (or the relay's), else the profile's subagent model. */
+  admit(task: Task | undefined, role: BoardBinding['role'], model?: string): Block | undefined {
+    model ??= role === 'orchestrator' ? this.deps.relayModel().model : role === 'reviewer' ? task?.reviewer.model : task?.worker.model;
+    return this.spend?.check(task, { starting: true, provider: model ? providerOf(model) : this.deps.subagentProvider?.() });
+  }
   get relayBusy() { return this.relayRun !== undefined; }
   watchdog() {
-    this.dog ??= new Watchdog({ swarm: this, children: this.deps.children, settings: () => this.settings(), limit: task => this.admit(task, 'worker'), warn: this.deps.warn });
+    this.dog ??= new Watchdog({ swarm: this, children: this.deps.children, settings: () => this.settings(), limit: task => task ? this.admit(task, 'worker') : this.admit(undefined, 'orchestrator'), warn: this.deps.warn });
     return this.dog;
   }
   /** After a restart: a relay run Pi resumed is the relay (no second one), then the board delivers what it still owes. */
@@ -169,7 +175,7 @@ export class Swarm {
     const board = this.open(), task = board.state.tasks.get(id);
     if (!task) throw new BoardRefusal(`No task ${id}.`);
     if (!brief.trim()) throw new BoardRefusal('A worker needs a brief.');
-    const blocked = this.admit(task, 'worker');
+    const blocked = this.admit(task, 'worker', run.model);
     if (blocked) { board.do('system', { type: 'block', task: id, reason: blocked.reason, note: blocked.note }); return `Not started: ${blocked.note}`; }
     if (task.repo && !this.deps.workspace) throw new BoardRefusal('Repository tasks need worker clones, which this Pi has not set up.');
     const n = task.attempts.length + 1;
@@ -212,8 +218,8 @@ export class Swarm {
      * request never goes out. */
     runtime: async (binding: BoardBinding, _id: string) => {
       if (!this.deps.runtime) throw new Error('No model runtime for board runs.');
-      return gatedRuntime(await this.deps.runtime(), () => {
-        const board = this.open(), task = binding.task ? board.state.tasks.get(binding.task) : undefined, block = this.spend?.check(task);
+      return gatedRuntime(await this.deps.runtime(), model => {
+        const board = this.open(), task = binding.task ? board.state.tasks.get(binding.task) : undefined, block = this.spend?.check(task, { provider: model?.provider });
         if (!block) return undefined;
         if (task && task.state !== 'accepted' && task.state !== 'cancelled' && task.state !== 'blocked') board.do('system', { type: 'block', task: task.id, reason: block.reason, note: block.note });
         return block.note;

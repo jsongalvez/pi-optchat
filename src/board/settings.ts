@@ -18,6 +18,9 @@ export interface SwarmSettings {
   /** Shared subscription quota: a command printing one JSON reading (see spend.ts), the percent at which new runs stop, and how
    * old a reading may be (minutes) before it counts as unreadable. Unset command: quota is shown as not metered. */
   quotaCommand?: string; quotaStopPercent: number; quotaMaxAgeMinutes: number;
+  /** Model provider -> the quota service ('<service>.<window>' in the reading) its runs are gated by. A provider missing here is
+   * blocked as meter_unreadable while a quota command is set. Replaces the default map whole when set. */
+  quotaServices: Record<string, string>;
   /** Where writers' clones go (each its own git clone; never a worktree of a live checkout). */
   cloneRoot: string;
   /** How often the watchdog looks, in seconds. */
@@ -28,7 +31,7 @@ export interface SwarmSettings {
   repos?: Record<string, RepoCommands>;
 }
 export const DEFAULTS: SwarmSettings = { silentMinutes: 20, fenceMinutes: 90, minFreeGb: 3, quotaStopPercent: 90, quotaMaxAgeMinutes: 30,
-  cloneRoot: '/mnt/data/swarm-clones', watchSeconds: 60 };
+  quotaServices: { anthropic: 'claude', 'opencode-go': 'go', 'openai-codex': 'plus' }, cloneRoot: '/mnt/data/swarm-clones', watchSeconds: 60 };
 
 export function readSettings(boardDir: string): SwarmSettings {
   const file = join(boardDir, 'settings.json');
@@ -36,7 +39,7 @@ export function readSettings(boardDir: string): SwarmSettings {
   const saved: unknown = JSON.parse(readFileSync(file, 'utf8'));
   if (!record(saved)) throw new Error(`${file} is not a JSON object.`);
   for (const [k, v] of Object.entries(saved)) {
-    const expected = k === 'relay' || k === 'repos' ? 'object' : k === 'capUsd' || k === 'reserveUsd' ? 'number' : k === 'quotaCommand' ? 'string' : k in DEFAULTS ? typeof (DEFAULTS as unknown as Record<string, unknown>)[k] : undefined;
+    const expected = k === 'relay' || k === 'repos' || k === 'quotaServices' ? 'object' : k === 'capUsd' || k === 'reserveUsd' ? 'number' : k === 'quotaCommand' ? 'string' : k in DEFAULTS ? typeof (DEFAULTS as unknown as Record<string, unknown>)[k] : undefined;
     if (!expected) throw new Error(`${file}: unknown setting ${k}.`);
     if (typeof v !== expected || v === null) throw new Error(`${file}: ${k} must be a ${expected}.`);
   }

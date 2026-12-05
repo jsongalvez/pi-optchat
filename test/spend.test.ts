@@ -1,5 +1,6 @@
 // Guards money and quota: a denied request never reaches the transport (zero requests), an unreadable or stale quota meter
-// blocks instead of reading as zero, caps count reserved room for running work, unpriced usage is counted as unknown, not free;
+// blocks instead of reading as zero, a run is stopped by its own service's quota only (another's never stops it, an unmapped
+// provider or missing service blocks), caps count reserved room for running work, unpriced usage is counted as unknown, not free;
 // and the watchdog marks silence once, fences past the deadline, ends attempts whose run is gone, and tells the owner once.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -45,14 +46,29 @@ test('quota: unreadable or stale readings block; a high reading blocks; a fresh 
   const settings = (): SwarmSettings => ({ ...DEFAULTS, cloneRoot: dir, minFreeGb: 0, quotaCommand: `cat ${file}` });
   let now = Date.now();
   const spend = () => new Spend(() => board, () => [], settings, () => undefined, () => now);
-  assert.equal(spend().check(undefined)?.reason, 'meter_unreadable');
-  writeFileSync(file, JSON.stringify({ ts: new Date(now - 3600_000).toISOString(), windows: { five_hour: { percent: 10 } } }));
-  assert.match(spend().check(undefined)?.note ?? '', /60 minutes old/);
-  writeFileSync(file, JSON.stringify({ ts: new Date(now).toISOString(), windows: { five_hour: { percent: 95 }, weekly: { percent: 7 } } }));
-  assert.equal(spend().check(undefined)?.reason, 'quota');
+  const claude = { provider: 'anthropic' };
+  assert.equal(spend().check(undefined, claude)?.reason, 'meter_unreadable');
+  writeFileSync(file, JSON.stringify({ ts: new Date(now - 3600_000).toISOString(), windows: { 'claude.five_hour': { percent: 10 } } }));
+  assert.match(spend().check(undefined, claude)?.note ?? '', /60 minutes old/);
+  writeFileSync(file, JSON.stringify({ ts: new Date(now).toISOString(), windows: { 'claude.five_hour': { percent: 95 }, 'claude.weekly': { percent: 7 } } }));
+  assert.equal(spend().check(undefined, claude)?.reason, 'quota');
   writeFileSync(file, JSON.stringify({ ts: new Date(now).toISOString(), percent: 40 }));
-  assert.equal(spend().check(undefined), undefined);
+  assert.equal(spend().check(undefined, claude), undefined);
   assert.equal(readQuota('echo not json'), undefined);
+});
+
+test('quota per service: a run stops at 90% of its own service only; an unmapped provider or missing service is unreadable', () => {
+  const dir = temp(), file = join(dir, 'q.json'), board = boardWith(), now = Date.now();
+  const spend = new Spend(() => board, () => [], () => ({ ...DEFAULTS, cloneRoot: dir, minFreeGb: 0, quotaCommand: `cat ${file}` }), () => undefined, () => now);
+  writeFileSync(file, JSON.stringify({ ts: new Date(now).toISOString(), windows: { 'claude.five_hour': { percent: 90 }, 'claude.weekly': { percent: 10 }, 'go.monthly': { percent: 94 }, 'plus.weekly': { percent: 20 } } }));
+  assert.equal(spend.check(undefined, { provider: 'anthropic' })?.reason, 'quota', 'own service at 90% blocks');
+  assert.equal(spend.check(undefined, { provider: 'openai-codex' }), undefined, 'go at 94% does not block a plus run');
+  assert.equal(spend.check(undefined, { provider: 'opencode-go' })?.reason, 'quota');
+  assert.equal(spend.check(undefined, { provider: 'zai' })?.reason, 'meter_unreadable', 'an unmapped provider is never unmetered');
+  assert.equal(spend.check(undefined)?.reason, 'meter_unreadable', 'an unknown provider is never unmetered');
+  writeFileSync(file, JSON.stringify({ ts: new Date(now + 1).toISOString(), windows: { 'go.monthly': { percent: 94 } } }));
+  const fresh = new Spend(() => board, () => [], () => ({ ...DEFAULTS, cloneRoot: dir, minFreeGb: 0, quotaCommand: `cat ${file}` }), () => undefined, () => now);
+  assert.equal(fresh.check(undefined, { provider: 'anthropic' })?.reason, 'meter_unreadable', 'a mapped service with no window is unreadable');
 });
 
 test('caps: task and swarm caps block, running work reserves room, unpriced tokens count as unknown', () => {
