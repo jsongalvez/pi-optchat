@@ -67,7 +67,11 @@ export class Swarm {
   readonly policy = POLICY;
   private spend: Spend | undefined;
   private dog: Watchdog | undefined;
-  constructor(private readonly deps: SwarmDeps) {
+  private readonly deps: SwarmDeps;
+  constructor(deps: SwarmDeps) {
+    // Callbacks reach Pi's UI, whose context goes stale on reload: they must never throw out of a late callback (that killed Pi).
+    const safe = <A extends unknown[]>(fn: (...a: A) => void) => (...a: A) => { try { fn(...a); } catch (e) { try { console.error(String(e)); } catch { /* nothing left */ } } };
+    this.deps = { ...deps, warn: safe(deps.warn), lead: deps.lead }; // a failing lead rejects into pump's catch, which warns safely
     if (deps.usage) this.spend = new Spend(() => this.open(), deps.usage, () => this.settings(), run => this.runTask(run), undefined, () => readReceipts(this.dir));
   }
   /** Live headless opencode workers by their run name ('oc-<task>#<n>'): not Pi runs, so the watchdog asks here. */
@@ -236,12 +240,16 @@ export class Swarm {
       const { live, done } = startOpencode(id, chosen.thinking ?? 'max', workerBrief(board.state.tasks.get(task.id)!, brief, true), space.clone);
       this.opencodeLive.set(name, live);
       board.do('system', { type: 'bind', task: task.id, attempt: n, run: name });
-      void done.then(r => this.opencodeEnded(task.id, n, name, `${OPENCODE_PREFIX}${id}`, r)).catch(e => this.deps.warn(`opencode end: ${String(e)}`));
+      this.watchOpencode(done, task.id, n, name, `${OPENCODE_PREFIX}${id}`);
       return `Started ${task.id}#${n} as ${name} (free tier).`;
     } catch (error) {
       board.do('system', { type: 'attempt_end', task: task.id, attempt: n, outcome: 'failed', note: `could not start: ${String(error)}` });
       throw error;
     }
+  }
+  /** A disposed swarm ignores a late end: the next session recovers the attempt from board.jsonl, as for a gone process. */
+  private watchOpencode(done: Promise<{ code: number | null; out: string }>, taskId: string, n: number, name: string, model: string) {
+    void done.then(r => { if (!this.closed) this.opencodeEnded(taskId, n, name, model, r); }).catch(e => { if (!this.closed) this.deps.warn(`opencode end: ${String(e)}`); });
   }
   private opencodeEnded(taskId: string, n: number, name: string, model: string, r: { code: number | null; out: string }) {
     this.opencodeLive.delete(name);
@@ -319,7 +327,7 @@ export class Swarm {
     for (const message of messages.slice(1)) logMessage(memory, message);
   }
   async close() {
-    this.closed = true; this.dog?.stop();
+    this.closed = true; this.dog?.stop(); this.opencodeLive.clear();
     await this.serial.run(async () => {});
     await this.relayMemory?.close();
   }
