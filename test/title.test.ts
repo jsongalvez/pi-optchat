@@ -108,7 +108,7 @@ test('the main window title follows the real Pi session: profile, working, runni
     await session.bindExtensions({ uiContext });
 
     assert.equal(titles[0], 'π fixture');
-    await sleep(300); // Interactive Pi writes its own "π - <cwd>" title right after session_start; ours follows.
+    await until(() => titles.length >= 3); // Interactive Pi writes its own "π - <cwd>" title right after session_start; ours follows.
     assert.ok(titles.length >= 3 && titles.every((t): boolean => t === 'π fixture'), JSON.stringify(titles));
 
     const running = session.prompt('Long task.');

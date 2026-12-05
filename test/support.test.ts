@@ -24,7 +24,7 @@ test('a test process leaves nothing in the temp dir: not a forgotten dir, not on
     const worker = new Worker(${JSON.stringify(worker)});
     worker.on('message', () => worker.terminate());`;
   try {
-    execFileSync(process.execPath, ['--import', 'tsx', '--import', new URL('./support.ts', import.meta.url).href, '-e', script],
+    execFileSync(process.execPath, ['--experimental-strip-types', '--disable-warning=ExperimentalWarning', '--import', new URL('../scripts/test-loader.ts', import.meta.url).href, '--import', new URL('./support.ts', import.meta.url).href, '-e', script],
       { cwd: fileURLToPath(new URL('..', import.meta.url)), env: { ...process.env, TMPDIR: temp, TEMP: temp, TMP: temp } });
     assert.deepEqual(readdirSync(temp).filter(name => name.startsWith('optchat-')), []);
   } finally { removeDir(temp); }

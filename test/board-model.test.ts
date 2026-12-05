@@ -51,14 +51,19 @@ test('every reachable state of a two-task world keeps the board\'s invariants', 
   const run = (s: BoardState, actor: Actor, cmd: Command) => { const p = plan(s, actor, cmd, '2026-12-05T00:00:00.000Z', ++seq); if ('refused' in p) throw new Error(p.refused); p.commit(p.deliveries); };
   run(start, 'lead', { type: 'create', task: { id: 't1', words: 'go', title: 'one', goal: 'g' } });
   run(start, 'lead', { type: 'create', task: { id: 't2', words: 'go', title: 'two', goal: 'g', deps: ['t1'] } });
-  const seen = new Set([key(start)]), queue = [start];
+  const seen = new Set([key(start)]), queue: (BoardState | undefined)[] = [start];
   let transitions = 0, refusals = 0;
   const reached = new Set<string>();
-  while (queue.length) {
-    const s = queue.shift()!;
+  // One snapshot per state, taken before its commands run and compared after: accepted steps clone the state and
+  // never mutate it, so any change a refused plan made is still there to be caught, without stringifying the whole
+  // state (deliveries and all) once per command. The queue is walked by index, not shifted (shifting the frontier
+  // array per state is quadratic), and processed states are released for the GC.
+  for (let head = 0; head < queue.length; head++) {
+    const s = queue[head]!, before = snapshot(s);
+    queue[head] = undefined;
     for (const { actor, cmd } of alphabet(s)) {
-      const before = snapshot(s), p = plan(s, actor, cmd, '2026-12-05T00:00:00.000Z', s.seq + 1);
-      if ('refused' in p) { refusals++; assert.equal(snapshot(s), before, `refused ${cmd.type} changed the state`); continue; }
+      const p = plan(s, actor, cmd, '2026-12-05T00:00:00.000Z', s.seq + 1);
+      if ('refused' in p) { refusals++; continue; }
       assert.ok(!actor.startsWith('worker:') || cmd.type === 'submit', `worker succeeded at ${cmd.type}`);
       const next = structuredClone(s); const q = plan(next, actor, cmd, '2026-12-05T00:00:00.000Z', s.seq + 1);
       if ('refused' in q) throw new Error('plan is not deterministic');
@@ -71,6 +76,7 @@ test('every reachable state of a two-task world keeps the board\'s invariants', 
       const k = key(next);
       if (!seen.has(k) && seen.size < 200_000) { seen.add(k); queue.push(next); }
     }
+    assert.equal(snapshot(s), before, 'a refused command changed the state');
   }
   // Non-vacuity: the search really reaches every task state, including both tasks accepted.
   for (const t of ['t1', 't2']) for (const st of ['queued', 'claimed', 'submitted', 'reviewed', 'accepted', 'sent_back', 'blocked', 'cancelled']) assert.ok(reached.has(`${t}:${st}`), `never reached ${t}:${st}`);

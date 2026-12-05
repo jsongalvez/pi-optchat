@@ -460,7 +460,7 @@ test('a process killed mid-batch resumes the chat view to the same lines as an u
     process.disconnect();
   `;
   const launch = (name: string) => {
-    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, join(dir, name)], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+    const child = spawn(process.execPath, ['--experimental-strip-types', '--disable-warning=ExperimentalWarning', '--import', new URL('../scripts/test-loader.ts', import.meta.url).href, '--input-type=module', '-e', script, join(dir, name)], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
     return { child, stopped: once(child, 'exit'), paused: once(child, 'message', { signal: AbortSignal.timeout(5000) }) };
   };
   const uninterrupted = launch('live'), interrupted = launch('killed');

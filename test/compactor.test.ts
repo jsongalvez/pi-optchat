@@ -48,57 +48,60 @@ async function setup() {
   // The compactor only sees sources over NODE bytes; the fake model reads just the last line.
   const run = (source: string, context = view, signal = new AbortController().signal) => compress({ context, source: `${'x'.repeat(600)}\n${source}`, part: { l: 0, i: 0 }, images: [] }, signal);
   const settle = () => new Promise(resolve => setTimeout(resolve, 20));
-  return { calls, run, settle, view };
+  // For calls that must appear (a retry, the next waiter): a fixed settle() loses to them under load.
+  const untilCalls = async (n: number) => { for (const deadline = Date.now() + 4000; calls.length < n && Date.now() < deadline;)
+    await new Promise(resolve => setTimeout(resolve, 5)); };
+  return { calls, run, settle, view, untilCalls };
 }
 
 test('parallel calls on a cold view wait until one call has started answering, and a warm view skips the wait', async () => {
-  const { calls, run, settle, view } = await setup();
+  const { calls, run, settle, view, untilCalls } = await setup();
   const replies = ['a', 'b', 'c'].map(source => run(source));
-  await settle();
+  await untilCalls(1); await settle();
   assert.deepEqual(calls.map(c => c.source), ['a'], 'only the primer starts while the shared view is cold');
   calls[0].answer();
-  await settle();
+  await untilCalls(3);
   assert.deepEqual(calls.map(c => c.source), ['a', 'b', 'c'], 'the rest start together once the primer answers, before it finishes');
   calls.forEach(c => { c.answer(); c.finish(); });
   assert.deepEqual(await Promise.all(replies), ['summary of a', 'summary of b', 'summary of c']);
   const warm = run('d', view.replace('</chat>', 'user: one new line\n</chat>'));
-  await settle();
+  await untilCalls(4);
   assert.equal(calls.length, 4, 'a newer view with the same cached prefix starts right away');
   calls[3].answer(); calls[3].finish();
   await warm;
 });
 
 test('a call whose view runs past a cold prefix that is being primed waits for that primer', { timeout: 5000 }, async () => {
-  const { calls, run, settle, view } = await setup();
+  const { calls, run, settle, view, untilCalls } = await setup();
   const longer = view.replace('</chat>', '0+1|user: a newer line\n'.repeat(4) + '</chat>');
   const replies = [run('a'), run('b', longer)];
-  await settle();
+  await untilCalls(1); await settle();
   assert.deepEqual(calls.map(c => c.source), ['a'], 'the longer view waits for the shorter one being primed');
   calls[0].answer();
-  await settle();
+  await untilCalls(2);
   assert.deepEqual(calls.map(c => c.source), ['a', 'b']);
   calls.forEach(c => { c.answer(); c.finish(); });
   await Promise.all(replies);
 });
 
 test('a failing primer releases the waiting calls instead of hanging them', { timeout: 5000 }, async () => {
-  const { calls, run, settle } = await setup();
+  const { calls, run, settle, untilCalls } = await setup();
   const replies = ['a', 'b', 'c'].map(source => run(source).catch((error: Error) => error.message));
-  await settle();
+  await untilCalls(1);
   calls[0].fail();
-  await settle();
+  await untilCalls(2);
   assert.equal(calls.length, 2, 'the next waiter primes in its place');
   calls[1].answer();
-  await settle();
+  await untilCalls(3);
   calls.slice(1).forEach(c => { c.answer(); c.finish(); });
   assert.deepEqual(await Promise.all(replies), ['invalid request', 'summary of b', 'summary of c']);
 });
 
 test('a waiting call that is cancelled stops at once without ever calling the model', { timeout: 5000 }, async () => {
-  const { calls, run, settle, view } = await setup();
+  const { calls, run, settle, view, untilCalls } = await setup();
   const primer = run('a'), cancel = new AbortController();
   const waiter = run('b', view, cancel.signal);
-  await settle();
+  await untilCalls(1); await settle();
   cancel.abort();
   await assert.rejects(waiter, { name: 'AbortError' });
   calls[0].answer(); calls[0].finish();
@@ -107,53 +110,53 @@ test('a waiting call that is cancelled stops at once without ever calling the mo
 });
 
 test('a dropped connection is asked again quietly instead of failing the summary', { timeout: 5000 }, async () => {
-  const { calls, run, settle } = await setup();
+  const { calls, run, untilCalls } = await setup();
   const reply = run('a');
-  await settle();
+  await untilCalls(1);
   calls[0].fail('terminated');
-  await settle();
+  await untilCalls(2);
   calls[1].answer(); calls[1].finish();
   assert.equal(await reply, 'summary of a');
 });
 
 test('an error that is not transient surfaces at once, and a transient one after two retries', { timeout: 5000 }, async () => {
-  const { calls, run, settle } = await setup();
+  const { calls, run, untilCalls } = await setup();
   const invalid = run('a').catch((error: Error) => error.message);
-  await settle();
+  await untilCalls(1);
   calls[0].fail('invalid request');
   assert.equal(await invalid, 'invalid request');
   const dropped = run('b').catch((error: Error) => error.message);
-  for (let i = 1; i <= 3; i++) { await settle(); calls[i].fail('terminated'); }
+  for (let i = 1; i <= 3; i++) { await untilCalls(i + 1); calls[i].fail('terminated'); }
   assert.equal(await dropped, 'terminated');
   assert.equal(calls.length, 4);
 });
 
 test('a provider stop that names a network error is asked again, and never kept as a refusal', { timeout: 5000 }, async () => {
-  const { calls, run, settle } = await setup();
+  const { calls, run, untilCalls } = await setup();
   const network = () => calls.at(-1)!.fail('Provider finish_reason: network_error', 'network_error'); // what pi-ai's OpenAI completions API reports
   const recovered = run('a');
-  await settle(); network();
-  await settle(); calls[1].answer(); calls[1].finish();
+  await untilCalls(1); network();
+  await untilCalls(2); calls[1].answer(); calls[1].finish();
   assert.equal(await recovered, 'summary of a', 'one network stop is retried and the next reply is used');
   const down = run('b').catch((error: Error) => error);
-  for (let i = 0; i < 3; i++) { await settle(); network(); }
+  for (let i = 0; i < 3; i++) { await untilCalls(3 + i); network(); }
   const error = await down;
   assert.ok(error instanceof Error && !(error instanceof Refused), 'still down after the retries: a plain error, so the summary is tried again later, not given up');
   assert.equal(calls.length, 5);
 });
 
 test("a provider's own 'error' stop is a plain error, not a refusal", { timeout: 5000 }, async () => {
-  const { calls, run, settle } = await setup();
+  const { calls, run, untilCalls } = await setup();
   const reply = run('a').catch((error: Error) => error);
-  for (let i = 0; i < 3; i++) { await settle(); calls.at(-1)!.fail('Provider stopped with: error', 'error'); } // what pi-ai's Mistral API reports
+  for (let i = 0; i < 3; i++) { await untilCalls(i + 1); calls.at(-1)!.fail('Provider stopped with: error', 'error'); } // what pi-ai's Mistral API reports
   const error = await reply;
   assert.ok(error instanceof Error && !(error instanceof Refused), 'the summary is tried again later, not kept raw');
 });
 
 test('a refusal the model itself stops with is final, without asking again', { timeout: 5000 }, async () => {
-  const { calls, run, settle } = await setup();
+  const { calls, run, untilCalls } = await setup();
   const reply = run('a');
-  await settle();
+  await untilCalls(1);
   calls[0].fail('The model refused to complete the request', 'refusal');
   await assert.rejects(reply, Refused);
   assert.equal(calls.length, 1);

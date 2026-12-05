@@ -10,7 +10,7 @@ import { Board } from '../src/board/board.ts';
 import { drain, deliveryTag, type Receiver } from '../src/board/inbox.ts';
 
 const kill = (dir: string, store: string, phase: string) => {
-  const r = spawnSync(process.execPath, ['--import', 'tsx', 'test/fixtures/board-crash.ts', dir, store, phase], { encoding: 'utf8' });
+  const r = spawnSync(process.execPath, ['--experimental-strip-types', '--disable-warning=ExperimentalWarning', '--import', new URL('../scripts/test-loader.ts', import.meta.url).href, 'test/fixtures/board-crash.ts', dir, store, phase], { encoding: 'utf8' });
   assert.equal(r.signal, 'SIGKILL', `${phase} did not die where planned: ${r.stderr}`);
 };
 const reviewer = (store: string): Receiver => ({

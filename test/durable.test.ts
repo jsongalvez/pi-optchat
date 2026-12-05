@@ -71,7 +71,7 @@ async function open(file: string, replies: FauxResponseStep[], compress: Compres
   const idle = async () => {
     const remembering = async () => (await root.context(context)).entries.some(e => e.kind !== 'pi.reset')
       || (await harness.inspect(context)).tasks.some(task => task.record.kind === 'optchat.remember');
-    while (await remembering()) await new Promise(resolve => setImmediate(resolve));
+    while (await remembering()) await new Promise(resolve => setTimeout(resolve, 5));
     await memory.settle();
   };
   const close = async () => { await harness.close(context); await memory.close(); await db.close(); };
@@ -594,7 +594,8 @@ function recording() {
     hold: (n = 0) => { left = n; gate = new Promise(resolve => { released = resolve; }); },
     release: () => { left = Infinity; released(); } };
 }
-const until = async (done: () => boolean | Promise<boolean>) => { while (!await done()) await new Promise(resolve => setImmediate(resolve)); };
+// Polls with a small wait, not a setImmediate spin: some checks here (harness.inspect, VACUUM INTO) cost real work per try.
+const until = async (done: () => boolean | Promise<boolean>) => { while (!await done()) await new Promise(resolve => setTimeout(resolve, 5)); };
 const generations = (agent: { sql: DatabaseSync }) => agent.sql.prepare('SELECT DISTINCT g FROM optchat_log ORDER BY g').all().map(row => row.g);
 
 test('a rebuild cut off by a restart resumes without summarizing anything twice, then switches to a log in date order', async () => {

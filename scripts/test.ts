@@ -1,5 +1,5 @@
 // Runs each test file in its own Node test process with a wall-clock limit, so one file that hangs fails on its own instead of holding the whole suite (a hang in transcript.test.ts once ran for 17 hours). Node's --test-timeout limits single tests, not a file whose event loop never empties. A file that prints no node test summary (ℹ pass/ℹ fail) counts as failed, with the reason named: a missing summary must never sum in as "0 fail", or a test-then-push wrapper (`npm test && push`) would read a run that never reported as a pass (AM-7).
-// Usage: tsx scripts/test.ts [files...]   (default: test/*.test.ts). TEST_FILE_TIMEOUT_S sets the limit (default 240).
+// Usage: tsx scripts/test.ts [files...]   (default: test/*.test.ts). TEST_FILE_TIMEOUT_S sets the limit (default 240). TEST_WORKERS sets how many files run at once (default: every core; the runner itself just waits on its children, so it needs none of the n-1 headroom Node's default keeps).
 import { spawn, spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
@@ -7,14 +7,16 @@ import { availableParallelism } from 'node:os';
 const limit = Number(process.env.TEST_FILE_TIMEOUT_S ?? 240) * 1000;
 const files = process.argv.slice(2).length ? process.argv.slice(2)
   : readdirSync('test').filter(name => name.endsWith('.test.ts')).sort().map(name => `test/${name}`);
-const workers = Math.max(1, availableParallelism() - 1); // node --test's own default file concurrency
+const requested = Number(process.env.TEST_WORKERS);
+const workers = Number.isFinite(requested) && requested >= 1 ? Math.floor(requested) : Math.max(1, availableParallelism());
+const loader = ['--experimental-strip-types', '--disable-warning=ExperimentalWarning', '--import', './scripts/test-loader.ts'];
 
 type Result = { file: string; code: number | null; timedOut: boolean; ms: number; output: string };
 
 function run(file: string): Promise<Result> {
   const start = Date.now();
   return new Promise(resolve => {
-    const child = spawn(process.execPath, ['--import', 'tsx', '--import', './test/support.ts', '--test', file],
+    const child = spawn(process.execPath, [...loader, '--import', './test/support.ts', '--test', file],
       { stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     let output = '';
     child.stdout.on('data', chunk => { output += chunk; });

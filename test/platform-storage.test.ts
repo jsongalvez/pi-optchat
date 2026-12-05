@@ -31,7 +31,7 @@ test('a profile lock is released by the OS when its owning process is killed', {
   const dir = mkdtempSync(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'oc-crash-'));
   const moduleUrl = new URL('../src/profiles.ts', import.meta.url).href;
   const script = `import { lockProfile } from ${JSON.stringify(moduleUrl)}; await lockProfile(process.argv[1], 'child owner'); process.send('ready');`;
-  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, dir], {
+  const child = spawn(process.execPath, ['--experimental-strip-types', '--disable-warning=ExperimentalWarning', '--import', new URL('../scripts/test-loader.ts', import.meta.url).href, '--input-type=module', '-e', script, dir], {
     cwd: new URL('..', import.meta.url), stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
   });
   let stderr = '', exited = false;
