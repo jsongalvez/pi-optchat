@@ -82,8 +82,10 @@ export function fieldMapRunFile(task: string, cwd: string): string | undefined {
   const path = task.match(RUN_FILE)?.[0];
   return path === undefined ? undefined : expand(path, cwd);
 }
+/** The procedure for a stage: the pinned pack, undefined when it can't be found, or 'off' when the Pinned stage skills setting is off. */
+export type PackChoice = Pack | undefined | 'off';
 /** Why a spawn task may not start (undefined: it may). Blind tasks and tasks that name no run file and field-map pass unchanged. */
-export function dispatchRefusal(task: string, cwd: string, blind: boolean, deps: GateDeps, pack: Pack | undefined) {
+export function dispatchRefusal(task: string, cwd: string, blind: boolean, deps: GateDeps, pack: PackChoice) {
   if (blind) return undefined;
   const path = fieldMapRunFile(task, cwd);
   if (path === undefined) return undefined;
@@ -133,13 +135,14 @@ type Entry = { type: string; customType?: string; data?: unknown };
  * session still knows it. `pack` resolves the procedure from the loaded skills.
  */
 export function leadToolCall(toolName: string, input: Record<string, unknown>, cwd: string, deps: GateDeps, entries: readonly Entry[],
-  pack: () => Pack | undefined, append: (customType: string, data: unknown) => void) {
+  pack: () => PackChoice, append: (customType: string, data: unknown) => void) {
   const after = written(toolName, input, cwd);
   if (!after) return undefined;
   const file = parseRunFile(after.text), reason = unconfirmed(file, deps);
   if (file.fields && !parseRunFile(after.before).fields && reason) return { block: true, reason: `Refused: this write starts the Fields (field-map) stage of ${after.path} before its shapes are confirmed. ${reason}` };
   const last = leadState(entries);
   const pinned = !reason ? (last?.path === after.path && last.pack ? last.pack : pack()) : undefined;
+  if (pinned === 'off') { if (last?.path !== after.path) append(STATE, { path: after.path }); return undefined; }
   if (!reason && !pinned) return { block: true, reason: `Refused: the shapes are confirmed but the ${PACK_SKILL} procedure is not loaded in this Pi, so the next stage could not be given it.` };
   if (last?.path !== after.path || (pinned && !last.pack)) append(STATE, { path: after.path, ...(pinned ? { pack: pinned } : {}) });
   return undefined;

@@ -610,7 +610,7 @@ export default function optchat(pi: ExtensionAPI) {
       // Built on every call, unlike the view, so it is never out of date; it goes last, after everything cached.
       // A Pathfinder run file whose shapes this lead confirmed: its pinned field-map procedure, built per call like the status line.
       return { messages: withPack(buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, prompt, previous, atWork(a.children.working)),
-        leadPack(ctx.sessionManager.getEntries(), a.children.gate)) };
+        a.config.pinnedSkills ? leadPack(ctx.sessionManager.getEntries(), a.children.gate) : undefined) };
     } catch (error) {
       // Pi catches extension errors. Explicitly abort so it cannot fall back to old context.
       ctx.abort();
@@ -621,7 +621,7 @@ export default function optchat(pi: ExtensionAPI) {
   });
   // Pathfinder's step-3 gate on the lead's own advance: starting the run file's Fields section needs its current shapes confirmed.
   pi.on('tool_call', (event, ctx) => active && !rpcWindow ? leadToolCall(event.toolName, event.input as Record<string, unknown>, ctx.cwd, active.children.gate,
-    ctx.sessionManager.getEntries(), () => resolvePack(skills), (type, data) => pi.appendEntry(type, data)) : undefined);
+    ctx.sessionManager.getEntries(), () => active?.config.pinnedSkills === false ? 'off' : resolvePack(skills), (type, data) => pi.appendEntry(type, data)) : undefined);
   pi.on('before_provider_request', (event, ctx) => ctx.model?.api === 'anthropic-messages' ? cachePayload(event.payload, { ttl: active?.config.cacheTtl ? '1h' : undefined }) : event.payload);
   pi.on('cache_warming_decision', () => ({ action: 'stop' }));
   pi.on('session_before_compact', (_event, ctx) => {

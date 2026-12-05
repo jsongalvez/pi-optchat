@@ -285,9 +285,9 @@ export class Children {
         : task.context ? { context: task.context === 'none' ? 'none' : 'files', contextFrom: 'task' }
         : { context: 'files', contextFrom: 'default' };
       // Pathfinder's step-3 gate: a field-map scout on unconfirmed shapes is refused before anything starts; a confirmed one is pinned its procedure.
-      const pack = resolvePack(this.skills(parentId)), refusal = dispatchRefusal(task.task, taskDirectory(cwd, task.cwd), context.context === 'none', this.gate, pack);
+      const pack = this.settings.pinnedSkills ? resolvePack(this.skills(parentId)) : 'off' as const, refusal = dispatchRefusal(task.task, taskDirectory(cwd, task.cwd), context.context === 'none', this.gate, pack);
       if (refusal) throw new Error(refusal);
-      const staged = context.context !== 'none' && fieldMapStage(task.task, taskDirectory(cwd, task.cwd)) ? { pack } : {};
+      const staged = pack !== 'off' && context.context !== 'none' && fieldMapStage(task.task, taskDirectory(cwd, task.cwd)) ? { pack } : {};
       return { ...task, model, thinking: task.thinking ?? profile.thinking, ...memory, ...context, ...staged };
     });
     if (this.closing) throw new Error('Profile is closing.');
@@ -397,11 +397,12 @@ export class Children {
         });
         // A field-map scout's pinned procedure, or a lead's once its run file's shapes are confirmed: added to each call, never stored.
         pi.on('context', (event, ctx) => {
+          if (!this.settings.pinnedSkills) return undefined;
           const pack = this.running.get(id)?.info.pack ?? this.history.records.get(id)?.pack ?? leadPack(ctx.sessionManager.getEntries(), this.gate);
           return pack ? { messages: withPack(event.messages, pack) } : undefined;
         });
         pi.on('tool_call', (event, ctx) => leadToolCall(event.toolName, event.input as Record<string, unknown>, directory, this.gate, ctx.sessionManager.getEntries(),
-          () => resolvePack(this.skills(id)), (type, data) => pi.appendEntry(type, data)));
+          () => this.settings.pinnedSkills ? resolvePack(this.skills(id)) : 'off', (type, data) => pi.appendEntry(type, data)));
         pi.on('before_provider_request', async (event, ctx) => {
           // Set by launch for a sibling's first request; a stop or an interrupt aborts the request, which ends the wait.
           const live = this.running.get(id), primed = live?.primed;

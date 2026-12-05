@@ -36,6 +36,9 @@ export const SETTINGS = {
   cacheTtl: { kind: 'toggle', label: '1-hour cache', default: false,
     description: 'On: the prompt cache lasts 1 hour, so a turn that starts more than 5 minutes after the last one reads its prefix instead of writing it again (a 1h write costs 2× input, a 5m write 1.25×). Off: 5 minutes, Anthropic\'s default.',
     applies: 'Applies from the next call.' },
+  pinnedSkills: { kind: 'toggle', label: 'Pinned stage skills', default: true,
+    description: 'On: a Pathfinder field-map stage whose shapes are confirmed gets the field-map skill text, pinned when the stage starts, in each model call. Off: it does not, for briefs that already name or copy the skill; the confirmation check stays.',
+    applies: 'Applies from the next call and to the next spawn.' },
 } as const;
 
 export type SettingKey = keyof typeof SETTINGS;

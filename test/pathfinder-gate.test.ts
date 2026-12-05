@@ -30,7 +30,7 @@ const model = { id: 'child', name: 'child', reasoning: false, input: ['text' as 
 const count = (text: string, marker: string) => text.split(marker).length - 1;
 type Request = { task: string; payload: string };
 
-async function setup(dir: string, skills: () => { name: string; filePath: string }[], leadWrite?: { path: string; content: string }) {
+async function setup(dir: string, skills: () => { name: string; filePath: string }[], leadWrite?: { path: string; content: string }, pinnedSkills = true) {
   const requests: Request[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   runtime.registerProvider('optchat-test', {
@@ -50,7 +50,7 @@ async function setup(dir: string, skills: () => { name: string; filePath: string
   });
   const memory = new Memory(join(dir, 'profile'), async input => input.source.slice(0, 100), () => {});
   const make = () => new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'optchat-test', model: 'child', thinking: 'off' }), () => 'RULES', async () => {}, () => {},
-    join(dir, 'profile'), { skills, settings: () => ({ subagentLevels: 2, maxAgents: 8 }), createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
+    join(dir, 'profile'), { skills, settings: () => ({ subagentLevels: 2, maxAgents: 8, pinnedSkills }), createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
   return { requests, make };
 }
 
@@ -152,6 +152,35 @@ test("lead side, real session: once the check confirmed the shapes, the Fields w
     const after = requests.slice(sent);
     assert.equal(after.length, 2, 'the write, then the answer');
     assert.deepEqual(after.map(r => count(r.payload, PACK_BODY)), [0, 1], 'the procedure arrives with the call after the stage opened, once');
+  } finally { await children.close(); removeDir(dir); }
+});
+
+// Protects quota and the skills pilot's arms: a brief that already copies the skill must not pay for it twice, so the setting turns pinning off while the confirmation gate stays.
+test('Pinned stage skills off: confirmed scouts and leads get no pinned copy and are not refused for a missing one; unconfirmed scouts are still refused', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-pathfinder-off-'));
+  const path = runFile(dir);
+  const fields = { path, content: '' };
+  let skills = [{ name: 'field-map', filePath: SKILL }];
+  const { requests, make } = await setup(dir, () => skills, fields, false);
+  const children = make(), cwd = join(dir, 'work');
+  try {
+    await assert.rejects(children.spawn([{ task: scout(path), cwd }], cwd), /before its shapes are confirmed/);
+    const [check] = await children.spawn([{ task: independentCheck, cwd }], cwd);
+    await until(() => !children.active);
+    runFile(dir, `check ${check}`);
+    fields.content = `${readFileSync(path, 'utf8')}\n## Fields\n\n| shape | family |\n`;
+    const sent = requests.length;
+    const [scoutId] = await children.spawn([{ task: scout(path), cwd }, { task: 'lead: continue the pathfind', cwd }], cwd);
+    await until(() => !children.active);
+    assert.equal(children.history.records.get(scoutId)?.state, 'completed');
+    assert.equal(children.history.records.get(scoutId)?.pack, undefined, 'nothing pinned at dispatch');
+    assert.equal(readFileSync(path, 'utf8'), fields.content, "the lead's Fields write went through");
+    const after = requests.slice(sent);
+    assert.equal(after.length, 3, 'the scout, then the lead writes and answers');
+    assert.ok(after.every(r => !r.payload.includes(PACK_BODY)), 'no call carries the procedure');
+    skills = [];
+    await children.spawn([{ task: scout(path), cwd }], cwd);
+    await until(() => !children.active);
   } finally { await children.close(); removeDir(dir); }
 });
 
