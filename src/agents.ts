@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, getAgentDir, type AgentSession, type AgentSessionEvent, type ExtensionAPI, type InlineExtension, type ModelRegistry } from '@earendil-works/pi-coding-agent';
 import * as sdk from '@earendil-works/pi-coding-agent';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
-import { StringEnum, type Api, type Model } from '@earendil-works/pi-ai';
+import type { Api, Model } from '@earendil-works/pi-ai';
 import { windowHandoff, cutOffChildren, stillRunning, RESTARTED } from './prompts.ts';
 import { promptSections, subagentPrompt } from './system-text.ts';
 import { memoryTools } from './tools.ts';
@@ -85,6 +85,9 @@ const packageName = (path: string): string | undefined => {
 /** A task's cwd may start with `~` and may be relative to the spawning agent's directory. */
 export const taskDirectory = (cwd: string, path = '.', windows = process.platform === 'win32') =>
   resolve(cwd, path.replace(windows ? /^~(?=$|[\\/])/ : /^~(?=$|\/)/, homedir()));
+/** A `{ type: 'string', enum }` schema typed for TypeBox. Pi-ai's StringEnum returns a pi-schema type since 1.5, which TypeBox's Static reads as unknown. */
+const StringEnum = <T extends readonly string[]>(values: T, options: { description: string }) =>
+  Type.Unsafe<T[number]>({ type: 'string', enum: [...values], ...options });
 const TITLE_DOC = 'Short label shown to the user, e.g. "Fix steering bug"';
 const CWD_DOC = 'Project directory the subagent works in (~ allowed); its AGENTS.md files load from there. Defaults to your current directory.';
 /** The spawn tools' tasks. What a task leaves out of model, thinking and memory is the profile's subagent choice. */
