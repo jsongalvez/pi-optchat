@@ -30,7 +30,8 @@ const model = { id: 'child', name: 'child', reasoning: false, input: ['text' as 
 const count = (text: string, marker: string) => text.split(marker).length - 1;
 type Request = { task: string; payload: string };
 
-async function setup(dir: string, skills: () => { name: string; filePath: string }[], leadWrite?: { path: string; content: string }, pinnedSkills = true) {
+// pinnedSkills unset: the setting's default (off), as a profile that never touched it has.
+async function setup(dir: string, skills: () => { name: string; filePath: string }[], leadCall?: { name: string; arguments: Record<string, string> }, pinnedSkills?: boolean) {
   const requests: Request[] = [];
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   runtime.registerProvider('optchat-test', {
@@ -39,9 +40,9 @@ async function setup(dir: string, skills: () => { name: string; filePath: string
       const user = context.messages.filter(x => x.role === 'user').map(x => textContent(x.content)).find(t => t.includes('Your task:') || !t.startsWith(PACK_MARK)) ?? '';
       const task = user.split('Your task:\n').at(-1) ?? '';
       requests.push({ task, payload: JSON.stringify(context) });
-      // The lead case: its first answer writes the run file's Fields section through the real write tool.
-      const call = leadWrite && task.startsWith('lead') && !context.messages.some(x => x.role === 'toolResult');
-      const message: AssistantMessage = { role: 'assistant', content: call ? [{ type: 'toolCall', id: 'w1', name: 'write', arguments: leadWrite }] : [{ type: 'text', text: 'done' }],
+      // The lead case: its first answer writes the run file's Fields section through a real tool (write or bash).
+      const call = leadCall && task.startsWith('lead') && !context.messages.some(x => x.role === 'toolResult');
+      const message: AssistantMessage = { role: 'assistant', content: call ? [{ type: 'toolCall', id: 'w1', ...leadCall }] : [{ type: 'text', text: 'done' }],
         api: m.api, model: m.id, provider: m.provider, stopReason: call ? 'toolUse' : 'stop', timestamp: Date.now(), usage: emptyUsage() };
       const stream = createAssistantMessageEventStream();
       queueMicrotask(() => { stream.push({ type: 'start', partial: message }); stream.push({ type: 'done', reason: call ? 'toolUse' : 'stop', message }); stream.end(); });
@@ -50,7 +51,7 @@ async function setup(dir: string, skills: () => { name: string; filePath: string
   });
   const memory = new Memory(join(dir, 'profile'), async input => input.source.slice(0, 100), () => {});
   const make = () => new Children(memory, new ModelRegistry(runtime), () => ({ provider: 'optchat-test', model: 'child', thinking: 'off' }), () => 'RULES', async () => {}, () => {},
-    join(dir, 'profile'), { skills, settings: () => ({ subagentLevels: 2, maxAgents: 8, pinnedSkills }), createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
+    join(dir, 'profile'), { skills, settings: () => ({ subagentLevels: 2, maxAgents: 8, ...(pinnedSkills === undefined ? {} : { pinnedSkills }) }), createSession: options => createAgentSession({ ...options, modelRuntime: runtime }) });
   return { requests, make };
 }
 
@@ -68,7 +69,7 @@ test('Pathfinder gate at the spawn boundary: refuse unconfirmed, stale or packle
   const dir = mkdtempSync(join(tmpdir(), 'optchat-pathfinder-'));
   const fieldMap = [{ name: 'field-map', filePath: SKILL }];
   let skills = fieldMap;
-  const { requests, make } = await setup(dir, () => skills);
+  const { requests, make } = await setup(dir, () => skills, undefined, true);
   const children = make(), cwd = join(dir, 'work');
   try {
     // Missing confirmation: the premature dispatch is refused and nothing starts.
@@ -122,7 +123,7 @@ test('Pathfinder gate at the spawn boundary: refuse unconfirmed, stale or packle
 test("Pathfinder gate on the lead's own advance: a Fields write on unconfirmed shapes is refused by the real write tool", async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-pathfinder-lead-'));
   const path = runFile(dir), before = readFileSync(path, 'utf8');
-  const { requests, make } = await setup(dir, () => [], { path, content: `${before}\n## Fields\n\n| shape | family |\n` });
+  const { requests, make } = await setup(dir, () => [], { name: 'write', arguments: { path, content: `${before}\n## Fields\n\n| shape | family |\n` } });
   const children = make(), cwd = join(dir, 'work');
   try {
     const [lead] = await children.spawn([{ task: 'lead: continue the pathfind', cwd }], cwd);
@@ -138,7 +139,7 @@ test("lead side, real session: once the check confirmed the shapes, the Fields w
   const dir = mkdtempSync(join(tmpdir(), 'optchat-pathfinder-lead-ok-'));
   const path = runFile(dir);
   const fields = { path, content: '' };
-  const { requests, make } = await setup(dir, () => [], fields);
+  const { requests, make } = await setup(dir, () => [], { name: 'write', arguments: fields }, true);
   const children = make(), cwd = join(dir, 'work');
   try {
     const [check] = await children.spawn([{ task: independentCheck, cwd }], cwd);
@@ -156,12 +157,12 @@ test("lead side, real session: once the check confirmed the shapes, the Fields w
 });
 
 // Protects quota and the skills pilot's arms: a brief that already copies the skill must not pay for it twice, so the setting turns pinning off while the confirmation gate stays.
-test('Pinned stage skills off: confirmed scouts and leads get no pinned copy and are not refused for a missing one; unconfirmed scouts are still refused', async () => {
+test('Pinned stage skills off by default: confirmed scouts and leads get no pinned copy and are not refused for a missing one; unconfirmed scouts are still refused', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-pathfinder-off-'));
   const path = runFile(dir);
   const fields = { path, content: '' };
   let skills = [{ name: 'field-map', filePath: SKILL }];
-  const { requests, make } = await setup(dir, () => skills, fields, false);
+  const { requests, make } = await setup(dir, () => skills, { name: 'write', arguments: fields });
   const children = make(), cwd = join(dir, 'work');
   try {
     await assert.rejects(children.spawn([{ task: scout(path), cwd }], cwd), /before its shapes are confirmed/);
