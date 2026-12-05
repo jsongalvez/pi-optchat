@@ -4,7 +4,7 @@ import { current, ready } from './reduce.ts';
 import type { BoardState, Task } from './types.ts';
 
 export interface TaskRow {
-  id: string; title: string; auth: string; state: Task['state']; attempt?: string; attemptState?: string; run?: string;
+  id: string; title: string; words?: string; state: Task['state']; attempt?: string; attemptState?: string; run?: string;
   /** Who owes the next step, and what. */
   owes: string; since: string; evidence?: string; blocked?: string; landed?: string; problem?: string;
   /** Filled by the spend ledger (cost.ts) when one is attached. */
@@ -20,7 +20,8 @@ export interface BoardView {
   problems: string[];
   tasks: TaskRow[];
   inbox: { to: string; count: number }[];
-  auths: { id: string; state: string; scope: string; words: string; open: number }[];
+  /** The owner's recorded hold, when one is on. */
+  hold?: { words: string; at: string };
   spend?: { usd: number; tokens: number; unknown: number; capUsd?: number; coverage: string };
   /** The shared subscription quota reading, shown beside the swarm and never split across tasks. */
   quota?: string;
@@ -76,8 +77,8 @@ export function projection(state: BoardState, now: Date): BoardView {
       : `${told.text}: ${told.body.replace(/^\S+#\d+ review: (pass|send_back)\. /, '')}`;
     const e = task.evidence, commits = [...e?.kind === 'commit' ? [`${e.sha} (${e.files.length} files in ${e.repo})`] : [], ...task.landed ? [`landed ${task.landed}`] : []];
     const problem = task.state === 'blocked' ? `blocked (${task.blocked?.reason}): ${task.blocked?.note}`
-      : a?.state === 'silent' ? `no progress since ${a.progress}` : undefined;
-    return { id: task.id, title: task.title, auth: task.auth, state: task.state, ...a ? { attempt: `#${a.n}`, attemptState: a.state, ...a.run ? { run: a.run } : {} } : {},
+      : a?.state === 'paused' ? `paused: ${a.pause?.service} 5h meter near its limit; resumes after the reset` : a?.state === 'silent' ? `no progress since ${a.progress}` : undefined;
+    return { id: task.id, title: task.title, ...task.words ? { words: task.words } : {}, state: task.state, ...a ? { attempt: `#${a.n}`, attemptState: a.state, ...a.run ? { run: a.run } : {} } : {},
       owes: owes(state, task), since: a?.progress ?? '', ...evidenceText(task) ? { evidence: evidenceText(task) } : {},
       ...task.blocked ? { blocked: `${task.blocked.reason}: ${task.blocked.note}` } : {}, ...task.landed ? { landed: task.landed } : {}, ...problem ? { problem } : {},
       ...task.worker.model ? { model: task.worker.model } : {}, goal: task.goal, attempts: task.attempts.length, ...task.attempts[0] ? { started: task.attempts[0].started, updated: a!.progress } : {},
@@ -93,14 +94,14 @@ export function projection(state: BoardState, now: Date): BoardView {
     todos: [...state.todos].map(([id, t]) => ({ id, ...t })),
     problems: [...tasks.flatMap(t => t.problem ? [`${t.id}: ${t.problem}` ] : []), ...open.filter(q => Date.parse(q.deadline) < now.getTime()).map(q => `question ${q.id} past its deadline`)],
     tasks, inbox: [...inbox].map(([to, count]) => ({ to, count })),
-    auths: [...state.auths.values()].map(a => ({ id: a.id, state: a.state, scope: a.scope, words: a.words,
-      open: [...state.tasks.values()].filter(t => t.auth === a.id && t.state !== 'accepted' && t.state !== 'cancelled').length })),
+    ...state.hold ? { hold: state.hold } : {},
   };
 }
 
 /** The board as plain text, for the status tool and the lead. */
 export function statusText(view: BoardView, { full = false } = {}): string {
   const lines: string[] = [];
+  if (view.hold) lines.push(`OWNER HOLD since ${view.hold.at}: "${view.hold.words.slice(0, 160)}". Nothing new starts until the lead records his go.`);
   if (view.todos.length) lines.push(`Owner to-dos (${view.todos.length}):`, ...view.todos.map(t => `  [${t.id}] ${t.text}`));
   if (view.problems.length) lines.push(`Problems (${view.problems.length}):`, ...view.problems.map(p => `  ${p}`));
   const shown = full ? view.tasks : view.tasks.filter(t => t.state !== 'accepted' && t.state !== 'cancelled' || t.owes !== 'nobody');
@@ -109,7 +110,5 @@ export function statusText(view: BoardView, { full = false } = {}): string {
   if (hidden) lines.push(`  (${hidden} finished)`);
   if (view.inbox.length) lines.push(`Undelivered: ${view.inbox.map(i => `${i.to} ${i.count}`).join(', ')}`);
   if (view.spend) lines.push(`Spend (${view.spend.coverage}): $${view.spend.usd.toFixed(2)}${view.spend.capUsd !== undefined ? ` of $${view.spend.capUsd}` : ''}, ${view.spend.tokens} tokens${view.spend.unknown ? `, ${view.spend.unknown} calls without a price` : ''}`);
-  const auths = view.auths.filter(a => full || a.state === 'active' || a.state === 'held');
-  if (auths.length) lines.push('Authorizations:', ...auths.map(a => `  ${a.id} · ${a.state} · ${a.open} open · ${a.scope}`));
   return lines.join('\n') || 'The swarm board is empty.';
 }

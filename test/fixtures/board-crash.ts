@@ -7,8 +7,7 @@ import { drain, deliveryTag } from '../../src/board/inbox.ts';
 const [dir, store, phase] = process.argv.slice(2);
 const board = new Board(dir);
 if (phase === 'after-commit') {
-  board.do('lead', { type: 'authorize', id: 'a1', words: 'go', scope: 's', operations: ['research'], policy: 'v1' });
-  board.do('lead', { type: 'create', task: { id: 't1', auth: 'a1', title: 'one', goal: 'g' } });
+  board.do('lead', { type: 'create', task: { id: 't1', words: 'go', title: 'one', goal: 'g' } });
   board.do('orchestrator', { type: 'claim', task: 't1' });
   board.do('worker:t1#1', { type: 'submit', task: 't1', attempt: 1, evidence: { kind: 'no_change', reason: 'x' } });
   process.kill(process.pid, 'SIGKILL'); // The submission and its review item are on disk; nobody was woken.

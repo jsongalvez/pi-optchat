@@ -1,10 +1,10 @@
 // Guards money and quota on the free opencode route: spawn args and cwd (never a paid model), $0 free-tier tokens parsed from the
 // process's own output, quota stop bypassed only for the exact free model while the disk stop and concurrency cap still hold.
 import { test } from 'node:test';
+import { scratch } from './scratch.ts';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Children } from '../src/agents.ts';
 import { Swarm } from '../src/board/swarm.ts';
@@ -16,7 +16,7 @@ const until = async (what: string, ok: () => boolean) => { const end = Date.now(
 const sh = (cwd: string, ...a: string[]) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8' }).trim();
 
 test('free opencode worker: spawn args, cwd=clone, $0 tokens, quota bypass, disk and concurrency stops, no paid substitute', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'oc-test-')), profile = join(dir, 'profile'), bin = join(dir, 'bin'), log = join(dir, 'calls.log');
+  const dir = scratch('oc-test-'), profile = join(dir, 'profile'), bin = join(dir, 'bin'), log = join(dir, 'calls.log');
   const oldPath = process.env.PATH;
   try {
     mkdirSync(bin); mkdirSync(boardDirectory(profile), { recursive: true });
@@ -41,8 +41,7 @@ sleep ${'$'}{OC_SLEEP:-0}
     const swarm = new Swarm({ profileDirectory: profile, children: () => children, lead: async () => {}, userSaid: () => true, compress: async s => s.source, cwd: () => dir,
       relayModel: () => ({}), warn: () => {}, usage: () => [], workspace });
     const board = swarm.open();
-    board.do('lead', { type: 'authorize', id: 'a1', words: 'go', scope: 's', operations: ['build'], policy: 'v1' });
-    const make = (id: string, model: string) => board.do('lead', { type: 'create', task: { id, auth: 'a1', title: id, goal: 'g', repo: { path: source, branch: 'main' }, worker: { model } } });
+    const make = (id: string, model: string) => board.do('lead', { type: 'create', task: { id, words: 'go', title: id, goal: 'g', repo: { path: source, branch: 'main' }, worker: { model } } });
     make('t1', 'opencode/tinsel-alpha-free'); make('t2', 'opencode/tinsel-alpha-free'); make('p1', 'opencode/big-pickle'); make('m1', 'opencode/missing-free');
 
     // Paid or unlisted opencode models fail closed before any claim.
@@ -54,7 +53,7 @@ sleep ${'$'}{OC_SLEEP:-0}
     assert.equal(swarm.admit(board.state.tasks.get('t1'), 'worker', 'anthropic/claude-sonnet-5-5')?.reason, 'quota', 'paid route keeps it');
 
     // Disk stop still applies.
-    set({ minFreeGb: 1e9, opencodeConcurrency: 1 });
+    set({ minFreeGb: 1e9, stopFreeGb: 1e9, opencodeConcurrency: 1 });
     assert.match(await swarm.startWorker('t1', 'b', {}), /Not started.*GB free/);
     assert.equal(board.state.tasks.get('t1')!.blocked?.reason, 'disk');
     board.do('orchestrator', { type: 'unblock', task: 't1' });

@@ -2,9 +2,9 @@
 // worker whose request would pass its task's cap is cut off before the request, its task blocked; after a restart the board
 // picks up where it was (a running orchestrator run is not doubled, unhandled items are delivered once).
 import { test } from 'node:test';
+import { scratch } from './scratch.ts';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage, type Context } from '@earendil-works/pi-ai';
 import { createAgentSession, ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
@@ -16,7 +16,7 @@ import { readSettings, roleChoice } from '../src/board/settings.ts';
 import { Swarm } from '../src/board/swarm.ts';
 import { boardDirectory } from '../src/board/board.ts';
 
-process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), 'optchat-agent-'));
+process.env.PI_CODING_AGENT_DIR = scratch('optchat-agent-');
 const until = async (what: string, condition: () => boolean, ms = 20000) => {
   const deadline = Date.now() + ms;
   while (!condition()) { if (Date.now() > deadline) throw new Error(`Timed out: ${what}`); await new Promise(r => setTimeout(r, 20)); }
@@ -26,7 +26,7 @@ const model = { id: 'child', name: 'child', reasoning: false, input: ['text' as 
 const TEST_MODEL = { model: 'optchat-test/child', thinking: 'off' };
 
 async function setup(settings: object, costPerRequest = 0) {
-  const dir = mkdtempSync(join(tmpdir(), 'swarm-limit-')), profile = join(dir, 'profile');
+  const dir = scratch('swarm-limit-'), profile = join(dir, 'profile');
   mkdirSync(boardDirectory(profile), { recursive: true });
   writeFileSync(join(boardDirectory(profile), 'settings.json'), JSON.stringify({ minFreeGb: 0, cloneRoot: dir, worker: TEST_MODEL, reviewer: TEST_MODEL, ...settings }));
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
@@ -55,13 +55,12 @@ async function setup(settings: object, costPerRequest = 0) {
   swarm = new Swarm({ profileDirectory: profile, children: () => children, lead: async text => { lead.push(text); }, userSaid: () => true,
     compress: async input => input.source.slice(0, 100), cwd: () => dir, relayModel: () => ({}), warn: w => warnings.push(w), usage: () => usage.entries, runtime: async () => runtime });
   const board = swarm.open();
-  board.do('lead', { type: 'authorize', id: 'a1', words: 'go', scope: 's', operations: ['research'], policy: 'v1' });
   return { swarm, children, memory, board, requests, lead, warnings, usage };
 }
 
 test('with the swarm cap reached nothing starts and no request goes out; the owner hears once', async () => {
   const { swarm, children, memory, board, requests } = await setup({ capUsd: 0 });
-  board.do('lead', { type: 'create', task: { id: 't1', auth: 'a1', title: 'one', goal: 'g' } });
+  board.do('lead', { type: 'create', task: { id: 't1', words: 'go', title: 'one', goal: 'g' } });
   swarm.kick();
   await new Promise(r => setTimeout(r, 300));
   assert.deepEqual(requests, []);
@@ -73,7 +72,7 @@ test('with the swarm cap reached nothing starts and no request goes out; the own
 
 test('a worker that reaches its task cap is stopped before its next request, and its task is blocked', async () => {
   const { swarm, children, memory, board, requests } = await setup({}, 2);
-  board.do('lead', { type: 'create', task: { id: 't1', auth: 'a1', title: 'one', goal: 'g', capUsd: 1 } });
+  board.do('lead', { type: 'create', task: { id: 't1', words: 'go', title: 'one', goal: 'g', capUsd: 1 } });
   swarm.kick();
   await until('t1 blocked', () => board.state.tasks.get('t1')?.state === 'blocked');
   await until('runs settle', () => !children.active);
@@ -84,7 +83,7 @@ test('a worker that reaches its task cap is stopped before its next request, and
 });
 
 test('a present worker/reviewer settings object with a missing model or thinking is refused at the read, before any claim or spawn', () => {
-  const board = join(mkdtempSync(join(tmpdir(), 'swarm-bad-')), 'board');
+  const board = join(scratch('swarm-bad-'), 'board');
   mkdirSync(board, { recursive: true });
   for (const bad of [{ worker: {} }, { reviewer: { thinking: 'medium' } }, { worker: { model: 'a/b' } }, { worker: { model: 'noprovider', thinking: 'low' } }, { reviewer: { model: 'a/b', thinking: 'loud' } }]) {
     writeFileSync(join(board, 'settings.json'), JSON.stringify(bad));
@@ -94,14 +93,13 @@ test('a present worker/reviewer settings object with a missing model or thinking
 });
 
 test('workers and pending reviewers are spawned with the role default: unset -> Sonnet medium, settings, explicit overrides (captured args, no model call)', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'swarm-spawn-')), profile = join(dir, 'profile'), settings = join(boardDirectory(profile), 'settings.json');
+  const dir = scratch('swarm-spawn-'), profile = join(dir, 'profile'), settings = join(boardDirectory(profile), 'settings.json');
   mkdirSync(boardDirectory(profile), { recursive: true });
   const spawned: any[] = [];
   const children = { spawnBound: async (input: any) => { spawned.push(input); return `run${spawned.length}`; }, history: { records: new Map() }, working: [], close: async () => {} } as unknown as Children;
   const swarm = new Swarm({ profileDirectory: profile, children: () => children, lead: async () => {}, userSaid: () => true, compress: async s => s.source, cwd: () => dir, relayModel: () => ({}), warn: () => {} });
   const board = swarm.open();
-  board.do('lead', { type: 'authorize', id: 'a1', words: 'go', scope: 's', operations: ['research'], policy: 'v1' });
-  const make = (id: string, extra: object = {}) => board.do('lead', { type: 'create', task: { id, auth: 'a1', title: id, goal: 'g', ...extra } });
+  const make = (id: string, extra: object = {}) => board.do('lead', { type: 'create', task: { id, words: 'go', title: id, goal: 'g', ...extra } });
   const submitted = async (id: string) => {
     const t = board.state.tasks.get(id)!, n = t.attempts.length;
     board.do(`worker:${id}#${n}` as any, { type: 'submit', task: id, attempt: n, evidence: { kind: 'no_change', reason: 'x' } });
@@ -128,7 +126,7 @@ test('workers and pending reviewers are spawned with the role default: unset -> 
 });
 
 test('a task with no model gets the settings default (Sonnet when unset), never the profile subagent model; explicit choices win', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'swarm-role-')), board = boardDirectory(dir);
+  const dir = scratch('swarm-role-'), board = boardDirectory(dir);
   mkdirSync(board, { recursive: true });
   assert.deepEqual(roleChoice(board, 'worker', {}, {}), { model: 'anthropic/claude-sonnet-5-5', thinking: 'medium' }, 'no settings file');
   assert.deepEqual(roleChoice(board, 'reviewer', undefined, {}), { model: 'anthropic/claude-sonnet-5-5', thinking: 'medium' });

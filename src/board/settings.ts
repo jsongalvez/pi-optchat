@@ -16,9 +16,11 @@ export interface SwarmSettings {
   capUsd?: number;
   /** Minutes without observed progress before an attempt is marked silent, and before a silent one is fenced. */
   silentMinutes: number; fenceMinutes: number;
-  /** Free disk (GB) below which no new run starts, on the clone root and on /. */
-  minFreeGb: number;
-  /** Shared subscription quota: a command printing one JSON reading (see spend.ts), the percent at which new runs stop, and how
+  /** Free disk (GB) below which the board deletes its own junk first (landed or cancelled clones, scratch dirs), on the clone root
+   * and on /; and the floor (`stopFreeGb`) under which, even after that, no new run or clone starts. */
+  minFreeGb: number; stopFreeGb: number;
+  /** Shared subscription quota: a command printing one JSON reading (see spend.ts), the percent at which new runs stop (for a 5h window: running
+   * work pauses and resumes after the reset; weekly/monthly windows still stop it), and how
    * old a reading may be (minutes) before it counts as unreadable. Unset command: quota is shown as not metered. */
   quotaCommand?: string; quotaStopPercent: number; quotaMaxAgeMinutes: number;
   /** Model provider -> the quota service ('<service>.<window>' in the reading) its runs are gated by. A provider missing here is
@@ -37,7 +39,7 @@ export interface SwarmSettings {
   /** Most opencode workers running at once. */
   opencodeConcurrency: number;
 }
-export const DEFAULTS: SwarmSettings = { silentMinutes: 20, fenceMinutes: 90, minFreeGb: 3, quotaStopPercent: 90, quotaMaxAgeMinutes: 30,
+export const DEFAULTS: SwarmSettings = { silentMinutes: 20, fenceMinutes: 90, minFreeGb: 3, stopFreeGb: 1, quotaStopPercent: 90, quotaMaxAgeMinutes: 30,
   quotaServices: { anthropic: 'claude', 'opencode-go': 'go', 'openai-codex': 'plus' }, cloneRoot: '/mnt/data/swarm-clones', watchSeconds: 60, opencodeConcurrency: 2 };
 
 const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];

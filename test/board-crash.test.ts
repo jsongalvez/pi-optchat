@@ -1,10 +1,10 @@
 // Guards delivery across crashes: a process killed between recording a submission and waking its reviewer, or between the
 // reviewer keeping the item and the board acknowledging it, neither loses the review nor delivers it twice.
 import { test } from 'node:test';
+import { scratch } from './scratch.ts';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdtempSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Board } from '../src/board/board.ts';
 import { drain, deliveryTag, type Receiver } from '../src/board/inbox.ts';
@@ -20,7 +20,7 @@ const reviewer = (store: string): Receiver => ({
 const copies = (store: string) => existsSync(store) ? readFileSync(store, 'utf8').split('\n').filter(l => l.startsWith('[delivery ')).length : 0;
 
 test('killed after the record and before the wake: the reopened board delivers the review once', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'crash-')), store = join(dir, 'reviewer.log');
+  const dir = scratch('crash-'), store = join(dir, 'reviewer.log');
   kill(dir, store, 'after-commit');
   const board = new Board(dir);
   assert.equal(board.state.tasks.get('t1')!.state, 'submitted');
@@ -32,7 +32,7 @@ test('killed after the record and before the wake: the reopened board delivers t
 });
 
 test('killed after the recipient kept the item and before the ack: reopening acknowledges it without a second delivery', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'crash-')), store = join(dir, 'reviewer.log');
+  const dir = scratch('crash-'), store = join(dir, 'reviewer.log');
   kill(dir, store, 'after-commit');
   kill(dir, store, 'after-receive');
   assert.equal(copies(store), 1);
@@ -45,7 +45,7 @@ test('killed after the recipient kept the item and before the ack: reopening ack
 });
 
 test('non-vacuity: a receiver that does not check its own store does deliver twice after the same crash', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'crash-')), store = join(dir, 'reviewer.log');
+  const dir = scratch('crash-'), store = join(dir, 'reviewer.log');
   kill(dir, store, 'after-commit');
   kill(dir, store, 'after-receive');
   await drain(new Board(dir), to => to.startsWith('reviewer:'), { ...reviewer(store), received: () => false });
@@ -53,7 +53,7 @@ test('non-vacuity: a receiver that does not check its own store does deliver twi
 });
 
 test('a delivery that fails stays pending for the next drain', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'crash-')), store = join(dir, 'reviewer.log');
+  const dir = scratch('crash-'), store = join(dir, 'reviewer.log');
   kill(dir, store, 'after-commit');
   const board = new Board(dir);
   const failed = await drain(board, to => to.startsWith('reviewer:'), { received: () => false, deliver: () => { throw new Error('spawn refused'); } });

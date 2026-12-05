@@ -1,5 +1,5 @@
 /** The swarm: owner ↔ lead (main chat) ↔ orchestrator ↔ fresh workers, around one board (board.ts). Code, not models, moves
- * every delivery: the lead gets escalations and finished authorizations, never worker results; the orchestrator (relay) gets
+ * every delivery: the lead gets escalations, never worker results; the orchestrator (relay) gets
  * exceptions, reviews and questions; a submission wakes its reviewer; questions and guidance reach live workers. The relay is
  * a fresh run per wake that reads its own memory (relay/, summarized and zoomable like the main chat's), so its context resets
  * after each finished task. */
@@ -25,8 +25,7 @@ import { buildEvidence } from './evidence.ts';
 import { COVERAGE, gatedRuntime, providerOf, Spend, type Block } from './spend.ts';
 import { Watchdog } from './watchdog.ts';
 import type { UsageEntry } from '../usage.ts';
-import { briefPhases, holds, ownerGate, type OwnerMessage, type Scope } from '../owner-hold.ts';
-import { normal } from '../pathfinder.ts';
+import { logFreed } from './disk.ts';
 
 export interface SwarmDeps {
   profileDirectory: string;
@@ -35,8 +34,10 @@ export interface SwarmDeps {
   lead: (text: string) => Promise<void>;
   /** Whether the owner wrote these words in a message (the profile's memory). */
   userSaid: (words: string) => boolean;
-  /** The owner's own messages in order, for his holds (owner-hold.ts). Without it no hold is sensed. */
-  owner?: () => readonly OwnerMessage[];
+  /** No longer used (holds are explicit records now); left so the caller in src/index.ts still compiles. */
+  owner?: () => readonly unknown[];
+  /** Seconds-scale poll while a run waits out a 5h pause (default 5000 ms). */
+  pollMs?: number;
   compress: Compressor;
   /** Where the relay works, and where workers without a repository start. */
   cwd: () => string;
@@ -72,7 +73,8 @@ export class Swarm {
     // Callbacks reach Pi's UI, whose context goes stale on reload: they must never throw out of a late callback (that killed Pi).
     const safe = <A extends unknown[]>(fn: (...a: A) => void) => (...a: A) => { try { fn(...a); } catch (e) { try { console.error(String(e)); } catch { /* nothing left */ } } };
     this.deps = { ...deps, warn: safe(deps.warn), lead: deps.lead }; // a failing lead rejects into pump's catch, which warns safely
-    if (deps.usage) this.spend = new Spend(() => this.open(), deps.usage, () => this.settings(), run => this.runTask(run), undefined, () => readReceipts(this.dir));
+    if (deps.usage) this.spend = new Spend(() => this.open(), deps.usage, () => this.settings(), run => this.runTask(run), undefined, () => readReceipts(this.dir),
+      { logFreed: lines => { try { logFreed(this.dir, lines); } catch { /* the log is a courtesy; freeing space matters more */ } this.deps.warn(`Low disk: freed ${lines.join('; ')}`); } });
   }
   /** Live headless opencode workers by their run name ('oc-<task>#<n>'): not Pi runs, so the watchdog asks here. */
   readonly opencodeLive = new Map<string, Live>();
@@ -111,17 +113,34 @@ export class Swarm {
   }
   get opened() { return this.boardValue; }
   userSaid(words: string) { return this.deps.userSaid(words); }
-  /** The owner's latest message holding these words: an authorization's owner-message reference. */
-  private ownerMessage(words: string) { return this.deps.owner?.().findLast(m => normal(m.text).includes(normal(words))); }
-  /** Why the owner's words can't authorize work: they hold work instead of approving it ("let me give it a task"). */
-  holdingWords(words: string) {
-    const said = this.ownerMessage(words), held = said ? [...holds(said.text)] : [];
-    return held.length ? `those words hold work (${held.join(', ')}); they do not approve any. Quote the owner's go, or ask him.` : undefined;
+  /** Why new board work may not start: the owner's explicit hold, recorded by the lead and lifted only by his go. */
+  holdRefusal() {
+    const hold = this.open().state.hold;
+    return hold ? `The owner's hold is on (${hold.words.slice(0, 120)}); nothing new starts until the lead records his go.` : undefined;
   }
-  /** Why board work in these phases may not start under this authorization: an owner hold after its words (owner-hold.ts). */
-  ownerRefusal(phases: Iterable<Scope>, auth?: string) {
-    const messages = this.deps.owner?.() ?? [], words = auth ? this.open().state.auths.get(auth)?.words : undefined;
-    return messages.length ? ownerGate(messages, phases, words ? this.ownerMessage(words) : undefined).refusal : undefined;
+  /** A worker's run asks to go on while its service's 5h meter is near its limit: it pauses (after the step it just finished), and the
+   * request waits until the watchdog resumes the attempt after the reset. A reviewer or the relay (no attempt to pause) just waits
+   * until the 5h block clears. Resolves to undefined to go on, or a refusal if the attempt ended meanwhile or a hard limit applies. */
+  private async waitOutFiveHour(binding: BoardBinding, provider: string | undefined, block: Block): Promise<string | undefined> {
+    const board = this.open(), poll = this.deps.pollMs ?? 5000;
+    const task = binding.task ? board.state.tasks.get(binding.task) : undefined, own = binding.role === 'worker' && task ? task.attempts[binding.attempt! - 1] : undefined;
+    if (own && (own.state === 'running' || own.state === 'silent') && own === current(task!))
+      board.do('system', { type: 'pause', task: task!.id, attempt: own.n, service: block.pause!.service, note: block.note });
+    for (;;) {
+      await new Promise(resolve => setTimeout(resolve, poll).unref());
+      if (this.closed) return 'the swarm closed while paused';
+      if (own) { // The watchdog resumes it; a fence, cancel or end while paused ends the wait.
+        if (own.state === 'running') { // Resumed: re-check, in case a hard limit (weekly/monthly) or the 5h meter bites again.
+          const now = this.spend?.check(task, { provider });
+          if (now?.pause) { board.do('system', { type: 'pause', task: task!.id, attempt: own.n, service: now.pause.service, note: now.note }); continue; }
+          return now?.note;
+        }
+        if (own.state !== 'paused') return `attempt ended while paused (${own.state})`;
+      } else {
+        const now = this.spend?.check(task, { provider });
+        if (!now?.pause) return now?.note;
+      }
+    }
   }
   status(o: { full?: boolean }) { return statusText(this.view(), o); }
   view() {
@@ -163,7 +182,7 @@ export class Swarm {
   /** The live run of attempt 'worker:<task>#<n>'. */
   private liveRun(to: string) {
     const [task, n] = to.slice('worker:'.length).split('#'), attempt = this.open().state.tasks.get(task)?.attempts[Number(n) - 1];
-    const run = attempt?.run && (attempt.state === 'running' || attempt.state === 'silent') ? this.deps.children().live(attempt.run) : undefined;
+    const run = attempt?.run && (attempt.state === 'running' || attempt.state === 'silent' || attempt.state === 'paused') ? this.deps.children().live(attempt.run) : undefined;
     return run && ['running', 'waiting', 'paused'].includes(run.info.state) ? run.info.id : undefined;
   }
   private relayStore() {
@@ -201,8 +220,8 @@ export class Swarm {
     const board = this.open(), task = board.state.tasks.get(id);
     if (!task) throw new BoardRefusal(`No task ${id}.`);
     if (!brief.trim()) throw new BoardRefusal('A worker needs a brief.');
-    // A hold the owner gave after this task was queued stops it here, before anything is claimed or spent.
-    const held = this.ownerRefusal([...briefPhases(`${task.goal}\n${brief}`), ...task.repo ? ['build' as const] : []], task.auth);
+    // An owner hold recorded after this task was queued stops it here, before anything is claimed or spent.
+    const held = this.holdRefusal();
     if (held) throw new BoardRefusal(held);
     // The task's pinned worker (set by the lead) wins over the orchestrator's start choice.
     const chosen = roleChoice(this.dir, 'worker', task.worker, run);
@@ -294,6 +313,7 @@ export class Swarm {
       return gatedRuntime(await this.deps.runtime(), model => {
         const board = this.open(), task = binding.task ? board.state.tasks.get(binding.task) : undefined, block = this.spend?.check(task, { provider: model?.provider });
         if (!block) return undefined;
+        if (block.pause) return this.waitOutFiveHour(binding, model?.provider, block); // no hard cap on the 5h meter: pause, resume after the reset
         if (task && task.state !== 'accepted' && task.state !== 'cancelled' && task.state !== 'blocked') board.do('system', { type: 'block', task: task.id, reason: block.reason, note: block.note });
         return block.note;
       });

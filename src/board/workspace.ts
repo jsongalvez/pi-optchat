@@ -11,6 +11,7 @@ import { BoardRefusal, type Board } from './board.ts';
 import { git, outOfScope, tryGit } from './evidence.ts';
 import { repoPath, resolveDestination } from './destination.ts';
 import { Serial } from './inbox.ts';
+import { cleanJunk, diskNote, logFreed } from './disk.ts';
 import type { Task } from './types.ts';
 
 /** Free gigabytes on the filesystem holding path (or its nearest existing parent). */
@@ -28,7 +29,7 @@ const run = (cwd: string, command: string, timeoutMs: number) => new Promise<{ o
 /** Per-repository commands, keyed by the repository's path: setup in a fresh clone (install dependencies), derive (regenerate
  * derived files after a merge), test (must pass before a push). */
 export interface RepoCommands { bootstrap?: string; derive?: string; test?: string; timeoutMinutes?: number }
-export interface WorkspaceOptions { root: string; minFreeGb: number; commands?: (repo: string) => RepoCommands; warn?: (text: string) => void }
+export interface WorkspaceOptions { root: string; minFreeGb: number; stopFreeGb?: number; logFreed?: (lines: string[]) => void; commands?: (repo: string) => RepoCommands; warn?: (text: string) => void }
 
 export class Workspaces {
   private readonly serial = new Serial();
@@ -40,8 +41,9 @@ export class Workspaces {
     return path;
   }
   private roomCheck() {
-    const free = freeGb(this.options.root);
-    if (free < this.options.minFreeGb) throw new BoardRefusal(`Only ${free.toFixed(1)} GB free under ${this.options.root} (limit ${this.options.minFreeGb} GB); no new clone.`);
+    const note = diskNote([this.options.root], { minFreeGb: this.options.minFreeGb, stopFreeGb: this.options.stopFreeGb ?? 1 }, freeGb,
+      () => cleanJunk(this.board().state, this.options.root, Date.now()), this.options.logFreed ?? (lines => logFreed(this.board().dir, lines)));
+    if (note) throw new BoardRefusal(`${note} No new clone.`);
   }
   /** A fresh clone for attempt n, at the tip of the task's branch now. */
   prepare(task: Task, n: number) {
@@ -69,7 +71,6 @@ export class Workspaces {
     const board = this.board(), now = board.state.tasks.get(task.id);
     if (!now || now.state !== 'accepted') throw new BoardRefusal(`${task.id} is not accepted.`);
     if (now.landed) return `${task.id} already landed at ${now.landed}.`;
-    if (!board.state.auths.get(now.auth)?.operations.includes('push')) throw new BoardRefusal(`Authorization ${now.auth} does not allow pushing; escalate to the lead.`);
     const e = now.evidence, attempt = now.attempts.at(-1);
     if (e?.kind !== 'commit') throw new BoardRefusal(`${task.id} has no commit to land.`);
     const source = this.source(now);

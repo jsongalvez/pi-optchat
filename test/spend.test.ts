@@ -3,27 +3,28 @@
 // provider or missing service blocks), caps count reserved room for running work, unpriced usage is counted as unknown, not free;
 // and the watchdog marks silence once, fences past the deadline, ends attempts whose run is gone, and tells the owner once.
 import { test } from 'node:test';
+import { scratch } from './scratch.ts';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import { Board } from '../src/board/board.ts';
 import { gatedRuntime, readQuota, Spend } from '../src/board/spend.ts';
+import { cleanJunk, diskNote, type Fs } from '../src/board/disk.ts';
 import { DEFAULTS, type SwarmSettings } from '../src/board/settings.ts';
 import { Watchdog } from '../src/board/watchdog.ts';
 import type { Swarm } from '../src/board/swarm.ts';
 import type { Children } from '../src/agents.ts';
 import type { UsageEntry } from '../src/usage.ts';
+import type { Task } from '../src/board/types.ts';
 
-const temp = () => mkdtempSync(join(tmpdir(), 'spend-'));
+const temp = () => scratch('spend-');
 const usage = (runId: string, total: number, tokens = 1000): UsageEntry => ({ date: new Date().toISOString(), role: 'subagent', model: 'm', runId,
   usage: { input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: tokens, cost: { input: total, output: 0, cacheRead: 0, cacheWrite: 0, total } } });
 function boardWith(dir = temp()) {
   const board = new Board(dir);
-  board.do('lead', { type: 'authorize', id: 'a1', words: 'go', scope: 's', operations: ['research'], policy: 'v1' });
-  board.do('lead', { type: 'create', task: { id: 't1', auth: 'a1', title: 'one', goal: 'g', capUsd: 1 } });
-  board.do('lead', { type: 'create', task: { id: 't2', auth: 'a1', title: 'two', goal: 'g' } });
+  board.do('lead', { type: 'create', task: { id: 't1', words: 'go', title: 'one', goal: 'g', capUsd: 1 } });
+  board.do('lead', { type: 'create', task: { id: 't2', words: 'go', title: 'two', goal: 'g' } });
   return board;
 }
 
@@ -82,11 +83,70 @@ test('caps: task and swarm caps block, running work reserves room, unpriced toke
   board.do('orchestrator', { type: 'claim', task: 't2' });
   assert.equal(spend.check(board.state.tasks.get('t2')), undefined, '1.10 spent + 0.50 reserved < 2');
   assert.equal(spend.check(board.state.tasks.get('t2'), { starting: true })?.reason, 'spend_cap', 'a second start would pass the cap');
-  settings = { ...settings, minFreeGb: 1e9 };
+  settings = { ...settings, minFreeGb: 1e9, stopFreeGb: 1e9 };
   assert.equal(spend.check(undefined, { starting: true })?.reason, 'disk');
 });
 
-function watch(board: Board, live: Map<string, { updated: number; state: string }>, now: () => number, limit: () => ReturnType<Spend['check']> = () => undefined) {
+test('5h meter: near its limit work pauses (no hard cap) and the watchdog resumes it after the reset; a weekly limit still holds it', () => {
+  const dir = temp(), file = join(dir, 'q.json'), board = boardWith(), start = Date.now();
+  let now = start;
+  const settings = (): SwarmSettings => ({ ...DEFAULTS, cloneRoot: dir, minFreeGb: 0, quotaCommand: `cat ${file}` });
+  const spend = new Spend(() => board, () => [], settings, () => undefined, () => now);
+  const meter = (five: number, weekly: number) => { now += 61_000; writeFileSync(file, JSON.stringify({ ts: new Date(now).toISOString(), windows: { 'claude.five_hour': { percent: five }, 'claude.weekly': { percent: weekly } } })); }; // >60s apart: past Spend's reading cache
+  board.do('orchestrator', { type: 'claim', task: 't1' });
+  board.do('system', { type: 'bind', task: 't1', attempt: 1, run: 'r1' });
+  const live = new Map([['r1', { updated: start, state: 'running' }]]);
+  const task = board.state.tasks.get('t1')!;
+  meter(95, 10);
+  const paused = spend.check(task, { provider: 'anthropic' });
+  assert.equal(paused?.reason, 'quota'); assert.deepEqual(paused?.pause, { service: 'claude' }, '5h near its limit is a pause, not a refusal');
+  board.do('system', { type: 'pause', task: 't1', attempt: 1, service: paused!.pause!.service, note: paused!.note });
+  const { dog } = watch(board, live, () => now, t => spend.check(t, { provider: 'anthropic' }));
+  now = start + 200 * 60_000; meter(95, 10); // Well past the silent/fence timers: a paused attempt is neither.
+  dog.tick();
+  assert.equal(task.attempts[0].state, 'paused', 'still paused while the 5h meter is high');
+  meter(5, 95); // The 5h window reset, but the weekly meter is at its limit: unchanged hard stop, no resume.
+  assert.equal(spend.check(task, { provider: 'anthropic' })?.pause, undefined);
+  dog.tick();
+  assert.equal(task.attempts[0].state, 'paused', 'not resumed into a weekly hard limit');
+  meter(5, 10);
+  assert.ok(dog.tick().includes('resumed t1#1'), 'resumed automatically once the meter cleared');
+  assert.equal(task.attempts[0].state, 'running'); assert.equal(task.attempts[0].pause, undefined);
+});
+
+test('low disk: the board deletes its own junk first (landed/cancelled clones, old landing scratch) and logs it; it stops only under the floor', () => {
+  const root = '/fake-clones', sizes = new Map<string, number>(), present = new Set<string>();
+  for (const [p, n] of [['t1#1', 40], ['t2#1', 30], ['t3#1', 50], ['t4#1', 20], ['t4#2', 60], ['land-old', 10], ['land-young', 5], ['other', 5]] as [string, number][]) { present.add(`${root}/${p}`); sizes.set(`${root}/${p}`, n * 1e6); }
+  const fs: Fs = { exists: p => present.has(p), list: d => d === root ? [...present].filter(p => p.startsWith(`${root}/`)).map(p => p.slice(root.length + 1)) : [],
+    bytes: p => sizes.get(p) ?? 0, remove: p => { present.delete(p); } };
+  const attempt = (n: number, clone: string, state = 'finished') => ({ n, state, started: '', progress: '', clone });
+  const state = { tasks: new Map([
+    ['t1', { id: 't1', state: 'accepted', landed: 'abc', repo: {}, attempts: [attempt(1, `${root}/t1#1`)] }],
+    ['t2', { id: 't2', state: 'cancelled', attempts: [attempt(1, `${root}/t2#1`, 'fenced')] }],
+    ['t3', { id: 't3', state: 'claimed', attempts: [attempt(1, `${root}/t3#1`, 'running')] }],
+    ['t4', { id: 't4', state: 'submitted', attempts: [attempt(1, `${root}/t4#1`), attempt(2, `${root}/t4#2`, 'running')] }],
+  ]) } as unknown as Parameters<typeof cleanJunk>[0];
+  const freed = cleanJunk(state, root, Date.now(), { fs, ageOf: p => p.endsWith('land-old') ? 2 * 3_600_000 : 1000 });
+  assert.deepEqual([...present].sort(), [`${root}/land-young`, `${root}/other`, `${root}/t3#1`, `${root}/t4#2`], 'only its own finished junk went: no live clone, no young scratch, nothing else');
+  assert.match(freed.join('\n'), /t1#1: clone of accepted t1, 40 MB/); assert.match(freed.join('\n'), /land-old: leftover landing scratch/);
+  // Under 3 GB: clean, log what was freed, and carry on. Still under 1 GB after: only then stop.
+  const logged: string[] = []; let free = 2.5;
+  const note = diskNote(['/'], { minFreeGb: 3, stopFreeGb: 1 }, () => free, () => { free = 3.5; return freed; }, lines => logged.push(...lines));
+  assert.equal(note, undefined); assert.deepEqual(logged, freed);
+  const stop = diskNote(['/'], { minFreeGb: 3, stopFreeGb: 1 }, () => 0.5, () => [], lines => logged.push(...lines));
+  assert.match(stop ?? '', /after cleaning its own junk, under the 1 GB floor/); assert.equal(logged.at(-1), 'nothing of its own to delete');
+  const board = boardWith(); let gb = 2.5; const said: string[][] = [];
+  const spend = new Spend(() => board, () => [], () => ({ ...DEFAULTS, minFreeGb: 3, stopFreeGb: 1 }), () => undefined, () => Date.now(), () => [],
+    { free: () => gb, cleanup: () => { gb = 3.2; return ['clone freed']; }, logFreed: lines => said.push(lines) });
+  assert.equal(spend.check(undefined, { starting: true }), undefined, 'a start is not refused while cleanup gets back over 3 GB');
+  assert.deepEqual(said, [['clone freed']]);
+  gb = 0.4;
+  const stuck = new Spend(() => board, () => [], () => ({ ...DEFAULTS, minFreeGb: 3, stopFreeGb: 1 }), () => undefined, () => Date.now(), () => [],
+    { free: () => gb, cleanup: () => [], logFreed: () => {} });
+  assert.equal(stuck.check(undefined, { starting: true })?.reason, 'disk', 'still under 1 GB after cleanup: stop');
+});
+
+function watch(board: Board, live: Map<string, { updated: number; state: string }>, now: () => number, limit: (task?: Task) => ReturnType<Spend['check']> = () => undefined) {
   const stopped: string[] = [];
   const children = { live: (id: string) => live.has(id) ? { updated: live.get(id)!.updated, info: { state: live.get(id)!.state } } : undefined,
     history: { records: new Map([['gone', { state: 'failed' }]]) }, stop: async (id: string) => { stopped.push(id); } } as unknown as Children;
@@ -133,7 +193,7 @@ test('watchdog after a restart: an attempt whose run is gone ends; one never sta
 test('watchdog: a task blocked by a limit goes back to waiting once the limit clears, and only then', () => {
   const board = boardWith();
   board.do('system', { type: 'block', task: 't2', reason: 'quota', note: 'at 95%' });
-  board.do('lead', { type: 'create', task: { id: 't3', auth: 'a1', title: 'three', goal: 'g' } });
+  board.do('lead', { type: 'create', task: { id: 't3', words: 'go', title: 'three', goal: 'g' } });
   board.do('system', { type: 'block', task: 't3', reason: 'owner', note: 'needs a yes' });
   let blocked = true;
   const { dog } = watch(board, new Map(), () => Date.now(), () => blocked ? { reason: 'quota', note: 'still 95%' } : undefined);

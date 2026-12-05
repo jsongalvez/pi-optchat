@@ -1,11 +1,11 @@
 // Guards landing integrity for writers: each writer works in its own clone, so concurrent commits never share an index (the
 // five-helper incident) and none is empty; accepted commits land one at a time on the current target, never forced; empty
-// landings, failed tests, missing push authority and merge conflicts are refused with the worker clone kept.
+// landings, failed tests, and merge conflicts are refused with the worker clone kept.
 import { test } from 'node:test';
+import { scratch } from './scratch.ts';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Board } from '../src/board/board.ts';
 import { buildEvidence } from '../src/board/evidence.ts';
@@ -14,14 +14,13 @@ import { Workspaces } from '../src/board/workspace.ts';
 const sh = (cwd: string, cmd: string) => execFileSync('bash', ['-c', cmd], { cwd, encoding: 'utf8' }).trim();
 const shAsync = (cwd: string, cmd: string) => new Promise<string>((ok, no) => execFile('bash', ['-c', cmd], { cwd }, (e, out) => e ? no(e) : ok(out)));
 function world(ops: ('build' | 'push' | 'research')[] = ['build', 'push'], test?: string) {
-  const dir = mkdtempSync(join(tmpdir(), 'ws-')), bare = join(dir, 'remote.git'), source = join(dir, 'source');
+  const dir = scratch('ws-'), bare = join(dir, 'remote.git'), source = join(dir, 'source');
   sh(dir, `git init -q --bare -b main ${bare} && git init -q -b main source && cd source && git config user.email t@t && git config user.name t && echo base > base.txt && git add . && git commit -qm base && git remote add origin ${bare} && git push -q origin main`);
   const board = new Board(join(dir, 'board'));
-  board.do('lead', { type: 'authorize', id: 'a1', words: 'go', scope: 's', operations: ops, policy: 'v1' });
   const ws = new Workspaces(() => board, { root: join(dir, 'clones'), minFreeGb: 0, commands: () => test ? { test } : {} });
   /** Puts a task on the board and starts its attempt in a fresh clone. */
   const start = (id: string) => {
-    board.do('lead', { type: 'create', task: { id, auth: 'a1', title: id, goal: 'g', owned: ['f*'], repo: { path: source, branch: 'main', remote: 'origin' } } });
+    board.do('lead', { type: 'create', task: { id, words: 'go', title: id, goal: 'g', owned: ['f*'], repo: { path: source, branch: 'main', remote: 'origin' } } });
     const space = ws.prepare(board.state.tasks.get(id)!, 1);
     board.do('orchestrator', { type: 'claim', task: id, ...space });
     return space;
@@ -51,7 +50,7 @@ test('five writers commit at once, each in its own clone and index: five non-emp
   assert.ok(ids.every(id => w.board.state.tasks.get(id)!.landed));
 });
 
-test('a target that moved since the base still lands (merged and rechecked); a push without authority is refused', async () => {
+test('a target that moved since the base still lands (merged and rechecked)', async () => {
   const w = world();
   const s = w.start('t1');
   sh(s.clone, 'echo a > f1.txt && git add -A && git commit -qm a');
@@ -59,9 +58,6 @@ test('a target that moved since the base still lands (merged and rechecked); a p
   w.accept('t1');
   assert.match(await w.ws.integrate(w.board.state.tasks.get('t1')!), /^Landed/);
   assert.deepEqual(w.remoteFiles().sort(), ['base.txt', 'f1.txt', 'other.txt']);
-  const r = world(['build']);
-  const s2 = r.start('t1'); sh(s2.clone, 'echo a > f1.txt && git add -A && git commit -qm a'); r.accept('t1');
-  await assert.rejects(() => r.ws.integrate(r.board.state.tasks.get('t1')!), /does not allow pushing/);
 });
 
 test('an empty landing, failing tests and a conflict are refused; the worker clone is kept and the orchestrator told', async () => {

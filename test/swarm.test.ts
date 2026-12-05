@@ -2,9 +2,9 @@
 // reviewer and the review reaches the orchestrator with no forwarding by the lead; a dependent task starts only after its
 // dependency is accepted; the lead receives no worker result, only the finished-authorization note; the relay keeps its own memory.
 import { test } from 'node:test';
+import { scratch } from './scratch.ts';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage, type Context } from '@earendil-works/pi-ai';
 import { createAgentSession, ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
@@ -16,7 +16,7 @@ import { boardDirectory } from '../src/board/board.ts';
 import { Swarm } from '../src/board/swarm.ts';
 import { leadTool } from '../src/board/tools.ts';
 
-process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), 'optchat-agent-'));
+process.env.PI_CODING_AGENT_DIR = scratch('optchat-agent-');
 const until = async (what: string, condition: () => boolean, ms = 20000) => {
   const deadline = Date.now() + ms;
   while (!condition()) { if (Date.now() > deadline) throw new Error(`Timed out: ${what}`); await new Promise(r => setTimeout(r, 20)); }
@@ -40,7 +40,7 @@ function respond(context: Context, artifact: string): AssistantMessage['content'
 }
 
 async function setup(failRelay = 0, { hold = false, at }: { hold?: boolean; at?: string } = {}) {
-  const dir = at ?? mkdtempSync(join(tmpdir(), 'swarm-')), artifact = join(dir, 'report.md');
+  const dir = at ?? scratch('swarm-'), artifact = join(dir, 'report.md');
   writeFileSync(artifact, '# Findings\n');
   mkdirSync(boardDirectory(join(dir, 'profile')), { recursive: true });
   writeFileSync(join(boardDirectory(join(dir, 'profile')), 'settings.json'), JSON.stringify({ worker: { model: 'optchat-test/child', thinking: 'off' }, reviewer: { model: 'optchat-test/child', thinking: 'off' } }));
@@ -83,18 +83,15 @@ async function setup(failRelay = 0, { hold = false, at }: { hold?: boolean; at?:
   return { dir, swarm, children, memory, lead, warnings, roles, call, runtime };
 }
 
-test('two dependent tasks run end to end through relay, workers and reviewers; the lead hears only that the work is done', async () => {
+test('two dependent tasks run end to end through relay, workers and reviewers; the lead hears no worker results', async () => {
   const { swarm, children, memory, lead, warnings, roles, call } = await setup();
-  assert.match(await call({ action: 'authorize', words: 'run every task you like', scope: 'findings', operations: 'research' }), /Refused: words must be/);
-  assert.match(await call({ action: 'authorize', words: 'run the two findings tasks, then stop', scope: 'findings', operations: 'research', auth: 'a1' }), /Recorded/);
-  await call({ action: 'task', auth: 'a1', task: 't1', title: 'Findings', goal: 'A findings report' });
-  await call({ action: 'task', auth: 'a1', task: 't2', title: 'Follow-up', goal: 'Check t1', deps: 't1' });
+  assert.match(await call({ action: 'task', words: 'run every task you like', task: 'x', title: 'x', goal: 'x' }), /Refused: words must be/);
+  await call({ action: 'task', words: 'run the two findings tasks, then stop', task: 't1', title: 'Findings', goal: 'A findings report' });
+  await call({ action: 'task', words: 'run the two findings tasks, then stop', task: 't2', title: 'Follow-up', goal: 'Check t1', deps: 't1' });
   const board = swarm.open();
   await until('both tasks accepted', () => ['t1', 't2'].every(t => board.state.tasks.get(t)?.state === 'accepted'));
-  await until('lead told once', () => lead.length > 0);
   await until('runs settle', () => !children.active);
-  assert.deepEqual(lead.length, 1, `the lead got only the done note: ${lead.join(' | ')}`);
-  assert.match(lead[0], /no open work: 2 accepted/);
+  assert.deepEqual(lead, [], 'the lead hears nothing: no worker results, and no per-authorization done note');
   const t1 = board.state.tasks.get('t1')!;
   assert.equal(t1.evidence?.kind, 'file');
   assert.equal(t1.attempts[0].state, 'finished');
@@ -114,8 +111,7 @@ test('two dependent tasks run end to end through relay, workers and reviewers; t
 
 test('a failed orchestrator run loses nothing: its items wait in its memory for the next wake', async () => {
   const { swarm, children, memory, lead, warnings, call } = await setup(1);
-  await call({ action: 'authorize', words: 'run the two findings tasks', scope: 'findings', operations: 'research', auth: 'a1' });
-  await call({ action: 'task', auth: 'a1', task: 't1', title: 'Findings', goal: 'A findings report' });
+  await call({ action: 'task', words: 'run the two findings tasks, then stop', task: 't1', title: 'Findings', goal: 'A findings report' });
   const board = swarm.open();
   await until('the first relay run fails', () => warnings.some(w => /orchestrator run .* ended failed/.test(w)));
   await until('runs settle', () => !children.active);
@@ -123,15 +119,13 @@ test('a failed orchestrator run loses nothing: its items wait in its memory for 
   assert.equal(board.pending().length, 0, 'the item left the board only into the relay\'s memory');
   swarm.kick(); // The watchdog's periodic kick, or any later board change.
   await until('t1 accepted after the retry', () => board.state.tasks.get('t1')?.state === 'accepted');
-  await until('lead told', () => lead.length > 0);
   await until('runs settle', () => !children.active);
   await children.close(); await swarm.close(); await memory.close();
 });
 
 test('after Pi closes mid-attempt, a new Pi on the same profile ends the cut attempt and runs the task to the end', async () => {
   const first = await setup(0, { hold: true });
-  await first.call({ action: 'authorize', words: 'run the two findings tasks', scope: 'findings', operations: 'research', auth: 'a1' });
-  await first.call({ action: 'task', auth: 'a1', task: 't1', title: 'Findings', goal: 'A findings report' });
+  await first.call({ action: 'task', words: 'run the two findings tasks, then stop', task: 't1', title: 'Findings', goal: 'A findings report' });
   const before = first.swarm.open();
   await until('the worker is running', () => before.state.tasks.get('t1')?.attempts[0]?.run !== undefined && first.children.working.some(r => r.board?.role === 'worker'));
   await first.children.close(); await first.swarm.close(); await first.memory.close();

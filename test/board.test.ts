@@ -1,22 +1,21 @@
 // Guards the swarm board's record integrity: who may move work (identity), order and append-only replay, evidence refusal
 // (an empty commit never reaches review), and that a refused command leaves the record as it was.
 import { test } from 'node:test';
+import { scratch } from './scratch.ts';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Board, BoardRefusal } from '../src/board/board.ts';
 import { buildEvidence, covers } from '../src/board/evidence.ts';
 import { projection } from '../src/board/status.ts';
 
-const temp = () => mkdtempSync(join(tmpdir(), 'board-'));
+const temp = () => scratch('board-');
 const sha = (c: string) => c.repeat(40);
 export function seeded(dir = temp()) {
   const board = new Board(dir);
-  board.do('lead', { type: 'authorize', id: 'a1', words: 'build the swarm board', scope: 'pi-optchat swarm', operations: ['research', 'build'], policy: 'v1' });
-  board.do('lead', { type: 'create', task: { id: 't1', auth: 'a1', title: 'First', goal: 'Write it' } });
-  board.do('lead', { type: 'create', task: { id: 't2', auth: 'a1', title: 'Second', goal: 'Use t1', deps: ['t1'] } });
+  board.do('lead', { type: 'create', task: { id: 't1', words: 'build the swarm board', title: 'First', goal: 'Write it' } });
+  board.do('lead', { type: 'create', task: { id: 't2', words: 'build the swarm board', title: 'Second', goal: 'Use t1', deps: ['t1'] } });
   return board;
 }
 const refused = (fn: () => unknown, pattern: RegExp) => assert.throws(fn, (e: unknown) => e instanceof BoardRefusal && pattern.test(e.message));
@@ -38,7 +37,7 @@ test('a task moves queued → claimed → submitted → reviewed → accepted, a
 
 test('identity: workers cannot assign, approve, review others or submit for another attempt', () => {
   const board = seeded();
-  refused(() => board.do('worker:t1#1', { type: 'create', task: { id: 'x', auth: 'a1', title: 'x', goal: 'x' } }), /cannot assign/);
+  refused(() => board.do('worker:t1#1', { type: 'create', task: { id: 'x', words: 'build the swarm board', title: 'x', goal: 'x' } }), /cannot assign/);
   refused(() => board.do('worker:t1#1', { type: 'claim', task: 't1' }), /cannot start/);
   board.do('orchestrator', { type: 'claim', task: 't1' });
   refused(() => board.do('worker:t1#2', { type: 'submit', task: 't1', attempt: 1, evidence: { kind: 'no_change', reason: 'x' } }), /Only the worker of this attempt/);
@@ -47,29 +46,46 @@ test('identity: workers cannot assign, approve, review others or submit for anot
   board.do('reviewer:t1#1', { type: 'review', task: 't1', verdict: 'pass', reason: 'ok' });
   refused(() => board.do('reviewer:t1#1', { type: 'accept', task: 't1' }), /workers cannot approve/);
   refused(() => board.do('worker:t1#1', { type: 'accept', task: 't1' }), /workers cannot approve/);
-  refused(() => board.do('orchestrator', { type: 'authorize', id: 'a2', words: 'x', scope: 'x', operations: ['plan'], policy: 'v1' }), /Only the lead/);
+  });
+
+test('a task keeps the owner\'s exact words as provenance, with no authorization record; only the lead creates tasks', () => {
+  const board = seeded();
+  const t1 = new Board(board.dir).state.tasks.get('t1')!;
+  assert.equal(t1.words, 'build the swarm board'); assert.equal(t1.auth, undefined); assert.equal(board.state.auths.size, 0);
+  refused(() => board.do('lead', { type: 'create', task: { id: 'n', title: 'x', goal: 'x' } }), /exact words/);
+  refused(() => board.do('orchestrator', { type: 'create', task: { id: 'n', words: 'keep going', title: 'x', goal: 'x' } }), /Only the lead creates/);
+  refused(() => board.do('lead', { type: 'authorize', id: 'a9', words: 'x', scope: 'x', operations: ['plan'], policy: 'v1' }), /gone/);
+  refused(() => board.do('lead', { type: 'create', task: { id: 'n', auth: 'a1', title: 'x', goal: 'x' } }), /gone/);
 });
 
-test('the orchestrator plans new work only under an authorization that says the owner asked for it', () => {
+test('a hold exists only when the lead records it, stops creation and claims, and ends only with an explicit go', () => {
   const board = seeded();
-  refused(() => board.do('orchestrator', { type: 'create', task: { id: 't3', auth: 'a1', title: 'More', goal: 'More' } }), /does not let the orchestrator plan/);
-  board.do('lead', { type: 'authorize', id: 'a2', words: "I'm going to sleep, keep going", scope: 'pi-optchat swarm', operations: ['research', 'plan'], policy: 'v1' });
-  board.do('orchestrator', { type: 'create', task: { id: 't3', auth: 'a2', title: 'More', goal: 'More' } });
-  refused(() => board.do('orchestrator', { type: 'create', task: { id: 't4', auth: 'a2', title: 'Write', goal: 'x', repo: { path: '/r', branch: 'main' } } }), /does not cover writing/);
-});
-
-test('the authorization keeps the owner\'s words and scope; hold stops claims, cancel ends its tasks', () => {
-  const board = seeded();
-  board.do('lead', { type: 'auth', id: 'a1', to: 'held' });
-  refused(() => board.do('orchestrator', { type: 'claim', task: 't1' }), /not active/);
-  board.do('lead', { type: 'auth', id: 'a1', to: 'active' });
+  refused(() => board.do('orchestrator', { type: 'hold', words: 'stop' }), /Only the lead/);
+  refused(() => board.do('lead', { type: 'go', words: 'go' }), /No hold/);
+  board.do('lead', { type: 'hold', words: 'stop everything' });
+  refused(() => board.do('orchestrator', { type: 'claim', task: 't1' }), /owner's hold/);
+  refused(() => board.do('lead', { type: 'create', task: { id: 'n', words: 'more', title: 'x', goal: 'x' } }), /owner's hold/);
+  refused(() => board.do('lead', { type: 'hold', words: 'again' }), /already on/);
+  assert.equal(new Board(board.dir).state.hold?.words, 'stop everything', 'survives a reload');
+  board.do('lead', { type: 'go', words: 'ok go on' });
   board.do('orchestrator', { type: 'claim', task: 't1' });
-  board.do('lead', { type: 'auth', id: 'a1', to: 'cancelled' });
-  assert.equal(board.state.tasks.get('t1')!.state, 'cancelled');
-  assert.equal(board.state.tasks.get('t1')!.attempts[0].state, 'fenced');
-  refused(() => board.do('lead', { type: 'auth', id: 'a1', to: 'active' }), /final/);
-  const auth = new Board(board.dir).state.auths.get('a1')!;
-  assert.equal(auth.words, 'build the swarm board'); assert.equal(auth.scope, 'pi-optchat swarm');
+});
+
+test('old numbered authorizations replay from the journal untouched and are closed once on load, by a new line', () => {
+  const dir = temp(), at = '2026-12-01T00:00:00.000Z';
+  const old = (seq: number, cmd: object, actor = 'lead') => JSON.stringify({ seq, at, actor, cmd, deliveries: [] });
+  const text = [old(1, { type: 'authorize', id: 'a1', words: 'go', scope: 's', operations: ['build'], policy: 'v1' }),
+    old(2, { type: 'authorize', id: 'a2', words: 'held one', scope: 's', operations: ['research'], policy: 'v1' }),
+    old(3, { type: 'create', task: { id: 't1', words: 'build the swarm board', title: 'one', goal: 'g' } }), old(4, { type: 'auth', id: 'a2', to: 'held' })].join('\n') + '\n';
+  writeFileSync(join(dir, 'board.jsonl'), text);
+  const board = new Board(dir);
+  assert.equal(board.state.tasks.get('t1')!.state, 'queued', 'the old task is still there');
+  assert.deepEqual([...board.state.auths.values()].map(a => a.state), ['closed', 'closed']);
+  const after = readFileSync(join(dir, 'board.jsonl'), 'utf8');
+  assert.ok(after.startsWith(text), 'nothing already written changed (append-only)');
+  assert.equal(after.slice(text.length).trim().split('\n').length, 1, 'one closing line');
+  new Board(dir); assert.equal(readFileSync(join(dir, 'board.jsonl'), 'utf8'), after, 'a second load closes nothing more');
+  board.do('orchestrator', { type: 'claim', task: 't1' });
 });
 
 test('a fenced or superseded attempt\'s late result is refused; a send-back starts a fresh attempt', () => {
@@ -117,14 +133,14 @@ test('a read-only reader (status, Rex tab) neither repairs nor writes', () => {
   appendFileSync(board.file, '{"torn');
   const size = readFileSync(board.file).length, reader = new Board(board.dir, { readOnly: true });
   assert.equal(reader.state.tasks.size, 2);
-  assert.throws(() => reader.do('lead', { type: 'auth', id: 'a1', to: 'held' }), /read-only/);
+  assert.throws(() => reader.do('lead', { type: 'hold', words: 'stop' }), /read-only/);
   assert.equal(readFileSync(board.file).length, size);
 });
 
 test('a second writer is refused rather than interleaved', () => {
   const board = seeded(), other = new Board(board.dir);
   other.do('orchestrator', { type: 'claim', task: 't1' });
-  assert.throws(() => board.do('lead', { type: 'create', task: { id: 't9', auth: 'a1', title: 'x', goal: 'x' } }), /Another process wrote/);
+  assert.throws(() => board.do('lead', { type: 'create', task: { id: 't9', words: 'build the swarm board', title: 'x', goal: 'x' } }), /Another process wrote/);
 });
 
 test('acknowledging is idempotent; owner to-dos are not acknowledged but resolved', () => {
@@ -168,7 +184,7 @@ test('evidence: an empty commit, a commit off the assigned base and out-of-scope
 
 test('sideways questions: one at a time, only to a live attempt, no cycles, a missed deadline goes to the orchestrator once', () => {
   const board = seeded();
-  board.do('lead', { type: 'create', task: { id: 't3', auth: 'a1', title: 'Third', goal: 'x' } });
+  board.do('lead', { type: 'create', task: { id: 't3', words: 'build the swarm board', title: 'Third', goal: 'x' } });
   board.do('orchestrator', { type: 'claim', task: 't1' });
   const soon = new Date(Date.now() + 60_000).toISOString();
   refused(() => board.do('worker:t1#1', { type: 'ask', id: 'q1', task: 't1', attempt: 1, to: 't3', text: 'x?', deadline: soon }), /no live worker/);
