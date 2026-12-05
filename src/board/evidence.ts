@@ -3,7 +3,8 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { isAbsolute, relative, resolve } from 'node:path';
 import type { Evidence, Task } from './types.ts';
 import { BoardRefusal } from './board.ts';
 
@@ -19,15 +20,24 @@ export function covers(pattern: string, path: string) {
     : part === '?' ? '[^/]' : part.replace(/[.+^$(){}|[\]\\]/g, '\\$&')).join('');
   return new RegExp(`^${source}$`).test(path);
 }
+/** A pattern as git names files: repo-relative. An absolute (or ~) pattern inside the task's repo becomes relative to it (the repo
+ * root itself covers everything); one outside the repo can never match a changed file, so it stays as written and matches nothing. */
+export function repoRelative(pattern: string, repoPath: string | undefined) {
+  const p = pattern.replace(/^~(?=\/|$)/, homedir());
+  if (!isAbsolute(p) || !repoPath) return pattern;
+  const rel = relative(resolve(repoPath.replace(/^~(?=\/|$)/, homedir())), p);
+  return rel.startsWith('..') || isAbsolute(rel) ? pattern : rel || '.';
+}
 /** Files outside the task's owned and derived paths. A task that owns nothing has no write scope to check. */
-export function outOfScope(task: Pick<Task, 'owned' | 'derived'>, files: string[]) {
+export function outOfScope(task: Pick<Task, 'owned' | 'derived'> & { repo?: { path: string } }, files: string[]) {
   if (!task.owned.length) return [];
-  return files.filter(f => !task.owned.some(p => covers(p, f)) && !task.derived.some(p => covers(p, f)));
+  const own = task.owned.map(p => repoRelative(p, task.repo?.path)), der = task.derived.map(p => repoRelative(p, task.repo?.path));
+  return files.filter(f => !own.some(p => covers(p, f)) && !der.some(p => covers(p, f)));
 }
 
 export type Claim = { kind: 'commit'; repo?: string; sha?: string } | { kind: 'file'; path: string } | { kind: 'no_change'; reason: string };
 /** Evidence for a task's current attempt from the worker's claim; base is the attempt's assigned base commit. Throws BoardRefusal. */
-export function buildEvidence(task: Pick<Task, 'owned' | 'derived'>, claim: Claim, base: string | undefined, cwd: string): Evidence {
+export function buildEvidence(task: Pick<Task, 'owned' | 'derived'> & { repo?: { path: string } }, claim: Claim, base: string | undefined, cwd: string): Evidence {
   if (claim.kind === 'no_change') {
     if (!claim.reason?.trim()) throw new BoardRefusal('A no-change verdict needs its reason.');
     return { kind: 'no_change', reason: claim.reason.trim() };
