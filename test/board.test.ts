@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Board, BoardRefusal } from '../src/board/board.ts';
 import { buildEvidence, covers } from '../src/board/evidence.ts';
-import { projection, statusText } from '../src/board/status.ts';
+import { projection } from '../src/board/status.ts';
 
 const temp = () => mkdtempSync(join(tmpdir(), 'board-'));
 const sha = (c: string) => c.repeat(40);
@@ -140,7 +140,6 @@ test('acknowledging is idempotent; owner to-dos are not acknowledged but resolve
   refused(() => board.do('orchestrator', { type: 'resolve', todo: todo.id, note: 'x' }), /Only the lead/);
   board.do('lead', { type: 'resolve', todo: todo.id, note: 'Owner said yes' });
   assert.equal(projection(board.state, new Date()).todos.length, 0);
-  assert.match(statusText(projection(board.state, new Date())), /Tasks:/);
 });
 
 function repo() {

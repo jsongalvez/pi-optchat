@@ -18,6 +18,8 @@ export interface BoardView {
   inbox: { to: string; count: number }[];
   auths: { id: string; state: string; scope: string; words: string; open: number }[];
   spend?: { usd: number; tokens: number; unknown: number; capUsd?: number; coverage: string };
+  /** The shared subscription quota reading, shown beside the swarm and never split across tasks. */
+  quota?: string;
 }
 
 function owes(state: BoardState, task: Task): string {

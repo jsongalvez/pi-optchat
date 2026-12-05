@@ -29,8 +29,8 @@ function respond(context: Context, artifact: string): AssistantMessage['content'
   const call = (name: string, args: Record<string, string>, i = 0) => ({ type: 'toolCall' as const, id: `c${Date.now()}${i}`, name, arguments: args });
   if (first.includes('You are the swarm orchestrator')) {
     const items = first.split('New on the board:')[1].split('Board now:')[0];
-    const calls = [...items.matchAll(/\((ready|reviewed), (t\d)\)/g)].map(([, kind, task], i) =>
-      kind === 'ready' ? call('board', { action: 'start', task, brief: `Do ${task}` }, i) : call('board', { action: 'accept', task }, i));
+    const calls = [...items.matchAll(/\((ready|reviewed|exception), (t\d)\)/g)].map(([, kind, task], i) =>
+      kind !== 'reviewed' ? call('board', { action: 'start', task, brief: `Do ${task}` }, i) : call('board', { action: 'accept', task }, i));
     return calls.length ? calls : [{ type: 'text', text: 'Nothing to do.' }];
   }
   if (first.includes('You are a worker on the swarm board')) return [first.includes('task t1') ? call('board_submit', { kind: 'file', path: artifact }) : call('board_submit', { kind: 'no_change', reason: 'Nothing to change.' })];
@@ -38,18 +38,25 @@ function respond(context: Context, artifact: string): AssistantMessage['content'
   return [{ type: 'text', text: 'unexpected' }];
 }
 
-async function setup(failRelay = 0) {
-  const dir = mkdtempSync(join(tmpdir(), 'swarm-')), artifact = join(dir, 'report.md');
+async function setup(failRelay = 0, { hold = false, at }: { hold?: boolean; at?: string } = {}) {
+  const dir = at ?? mkdtempSync(join(tmpdir(), 'swarm-')), artifact = join(dir, 'report.md');
   writeFileSync(artifact, '# Findings\n');
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   const roles: string[] = [];
   runtime.registerProvider('optchat-test', { baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions', models: [model],
-    streamSimple: (m, context: Context) => {
+    streamSimple: (m, context: Context, options) => {
       const stream = createAssistantMessageEventStream(), first = textContent(context.messages.find(x => x.role === 'user')?.content);
       if (first.includes('You are the swarm orchestrator') && failRelay > 0) {
         failRelay--;
         const failed: AssistantMessage = { role: 'assistant', content: [], api: m.api, model: m.id, provider: m.provider, timestamp: Date.now(), usage: emptyUsage(), stopReason: 'error', errorMessage: 'usage limit' };
         queueMicrotask(() => { stream.push({ type: 'error', reason: 'error', error: failed }); stream.end(); });
+        return stream;
+      }
+      if (hold && first.includes('You are a worker') && !context.messages.some(x => x.role === 'toolResult')) {
+        // Holds the worker's first request until Pi closes, as a long model call would.
+        const message: AssistantMessage = { role: 'assistant', content: [], api: m.api, model: m.id, provider: m.provider, timestamp: Date.now(), usage: emptyUsage(), stopReason: 'aborted' };
+        stream.push({ type: 'start', partial: message });
+        options?.signal?.addEventListener('abort', () => { stream.push({ type: 'error', reason: 'aborted', error: message }); stream.end(); }, { once: true });
         return stream;
       }
       const content = respond(context, artifact);
@@ -70,7 +77,7 @@ async function setup(failRelay = 0) {
     compress: async input => input.source.slice(0, 100), cwd: () => dir, relayModel: () => ({}), warn: w => warnings.push(w) });
   const tool = leadTool(() => swarm) as unknown as { execute: (id: string, a: unknown) => Promise<{ content: { text: string }[] }> };
   const call = async (a: Record<string, unknown>) => (await tool.execute('x', a)).content[0].text;
-  return { dir, swarm, children, memory, lead, warnings, roles, call };
+  return { dir, swarm, children, memory, lead, warnings, roles, call, runtime };
 }
 
 test('two dependent tasks run end to end through relay, workers and reviewers; the lead hears only that the work is done', async () => {
@@ -116,4 +123,23 @@ test('a failed orchestrator run loses nothing: its items wait in its memory for 
   await until('lead told', () => lead.length > 0);
   await until('runs settle', () => !children.active);
   await children.close(); await swarm.close(); await memory.close();
+});
+
+test('after Pi closes mid-attempt, a new Pi on the same profile ends the cut attempt and runs the task to the end', async () => {
+  const first = await setup(0, { hold: true });
+  await first.call({ action: 'authorize', words: 'run the two findings tasks', scope: 'findings', operations: 'research', auth: 'a1' });
+  await first.call({ action: 'task', auth: 'a1', task: 't1', title: 'Findings', goal: 'A findings report' });
+  const before = first.swarm.open();
+  await until('the worker is running', () => before.state.tasks.get('t1')?.attempts[0]?.run !== undefined && first.children.working.some(r => r.board?.role === 'worker'));
+  await first.children.close(); await first.swarm.close(); await first.memory.close();
+  // A new Pi: same profile directory, nothing resumed (a headless start), so the attempt's run is gone.
+  const second = await setup(0, { at: first.dir });
+  second.swarm.recover();
+  const did = second.swarm.watchdog().tick();
+  assert.ok(did.includes('ended t1#1'), did.join(', '));
+  const board = second.swarm.open();
+  await until('t1 accepted on a second attempt', () => board.state.tasks.get('t1')?.state === 'accepted');
+  assert.equal(board.state.tasks.get('t1')!.attempts.length, 2);
+  await until('runs settle', () => !second.children.active);
+  await second.children.close(); await second.swarm.close(); await second.memory.close();
 });

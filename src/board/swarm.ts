@@ -19,6 +19,10 @@ import { projection, statusText } from './status.ts';
 import { leadTool, relayTool, reviewerTools, workerTools } from './tools.ts';
 import type { Delivery, Task } from './types.ts';
 import { RELAY_RULES, reviewerBrief, workerBrief } from './prompts.ts';
+import { readSettings } from './settings.ts';
+import { COVERAGE, gatedRuntime, Spend, type Block } from './spend.ts';
+import { Watchdog } from './watchdog.ts';
+import type { UsageEntry } from '../usage.ts';
 
 export interface SwarmDeps {
   profileDirectory: string;
@@ -34,13 +38,17 @@ export interface SwarmDeps {
   relayModel: () => { model?: string; thinking?: RunTask['thinking'] };
   warn: (text: string) => void;
   now?: () => Date;
-  /** Before any run starts (worker, reviewer, relay): throws a BoardRefusal, or returns a block for the task (spend.ts). */
-  admit?: (task: Task | undefined, role: BoardBinding['role']) => { reason: 'quota' | 'disk' | 'spend_cap' | 'meter_unreadable'; note: string } | undefined;
+  /** The profile's usage ledger: what board runs spent, by run (spend.ts). Without it nothing is metered. */
+  usage?: () => readonly UsageEntry[];
+  /** A fresh model runtime for one board run; every request it makes passes the spend and quota limit first. */
+  runtime?: () => Promise<object>;
   /** Prepares a writer's clone (workspace.ts); without it, repository tasks are refused. */
   workspace?: { prepare(task: Task, attempt: number): { clone: string; base: string }; integrate(task: Task): Promise<string> };
 }
 
 export const POLICY = 'swarm-v1';
+/** The usage run ID the relay's memory summaries are recorded under, and the bucket the relay's spend counts in. */
+export const RELAY_MEMORY = 'swarm-relay-memory', RELAY_TASK = '(orchestrator)';
 const HANDLED = '[relay handled]';
 export class Swarm {
   private boardValue: Board | undefined;
@@ -49,18 +57,48 @@ export class Swarm {
   private readonly serial = new Serial();
   private closed = false;
   readonly policy = POLICY;
-  constructor(private readonly deps: SwarmDeps) {}
+  private spend: Spend | undefined;
+  private dog: Watchdog | undefined;
+  constructor(private readonly deps: SwarmDeps) {
+    if (deps.usage) this.spend = new Spend(() => this.open(), deps.usage, () => this.settings(), run => this.runTask(run));
+  }
+  settings() { return readSettings(this.dir); }
+  /** The task a run's spend counts toward; the relay's runs and its summaries count toward the swarm as '(orchestrator)'. */
+  private runTask(run: string) {
+    if (run === RELAY_MEMORY) return RELAY_TASK;
+    const b = this.deps.children().history.records.get(run)?.board;
+    return b ? b.task ?? RELAY_TASK : undefined;
+  }
+  /** Why a new run may not start now (disk, quota, caps); undefined when it may. */
+  admit(task: Task | undefined, _role: BoardBinding['role']): Block | undefined { return this.spend?.check(task, { starting: true }); }
+  get relayBusy() { return this.relayRun !== undefined; }
+  watchdog() {
+    this.dog ??= new Watchdog({ swarm: this, children: this.deps.children, settings: () => this.settings(), limit: task => this.admit(task, 'worker'), warn: this.deps.warn });
+    return this.dog;
+  }
+  /** After a restart: a relay run Pi resumed is the relay (no second one), then the board delivers what it still owes. */
+  recover() {
+    const live = this.deps.children().working.find(r => r.board?.role === 'orchestrator');
+    if (live) this.relayRun = live.id;
+    this.open(); this.kick();
+  }
   get dir() { return boardDirectory(this.deps.profileDirectory); }
   /** The board, opened on first use (a profile without a swarm creates nothing until then). */
   open() {
     if (this.closed) throw new Error('The swarm is closed.');
-    this.boardValue ??= new Board(this.dir, { now: this.deps.now, warn: this.deps.warn });
+    if (!this.boardValue) { this.boardValue = new Board(this.dir, { now: this.deps.now, warn: this.deps.warn }); this.watchdog().start(); }
     return this.boardValue;
   }
   get opened() { return this.boardValue; }
   userSaid(words: string) { return this.deps.userSaid(words); }
   status(o: { full?: boolean }) { return statusText(this.view(), o); }
-  view() { return projection(this.open().state, this.open().date()); }
+  view() {
+    const v = projection(this.open().state, this.open().date());
+    if (!this.spend) return v;
+    const byTask = this.spend.byTask(), total = this.spend.total();
+    for (const row of v.tasks) { const c = byTask.get(row.id); if (c) row.cost = c; }
+    return { ...v, spend: { ...total, capUsd: this.settings().capUsd, coverage: COVERAGE }, quota: this.spend.quotaText() };
+  }
   /** Owner to-dos, for the start of every main-chat turn: they never wait behind worker results. */
   todosText() {
     const board = this.boardValue;
@@ -108,7 +146,7 @@ export class Swarm {
   }
   private async wakeRelay() {
     const board = this.open();
-    if (this.relayRun || this.deps.admit?.(undefined, 'orchestrator')) return; // Blocked: the watchdog shows it and wakes it once the limit clears.
+    if (this.relayRun || this.admit(undefined, 'orchestrator')) return; // Blocked: the watchdog shows it and wakes it once the limit clears.
     const memory = this.relayStore();
     await drain(board, to => to === 'orchestrator', {
       received: id => memory.root.some(e => e.receipt === id),
@@ -131,7 +169,7 @@ export class Swarm {
     const board = this.open(), task = board.state.tasks.get(id);
     if (!task) throw new BoardRefusal(`No task ${id}.`);
     if (!brief.trim()) throw new BoardRefusal('A worker needs a brief.');
-    const blocked = this.deps.admit?.(task, 'worker');
+    const blocked = this.admit(task, 'worker');
     if (blocked) { board.do('system', { type: 'block', task: id, reason: blocked.reason, note: blocked.note }); return `Not started: ${blocked.note}`; }
     if (task.repo && !this.deps.workspace) throw new BoardRefusal('Repository tasks need worker clones, which this Pi has not set up.');
     const n = task.attempts.length + 1;
@@ -151,7 +189,7 @@ export class Swarm {
   private async startReviewer(d: Delivery) {
     const board = this.open(), task = d.task ? board.state.tasks.get(d.task) : undefined, attempt = task && current(task);
     if (!task || !attempt || task.state !== 'submitted') return; // Superseded meanwhile: the item is simply received.
-    const blocked = this.deps.admit?.(task, 'reviewer');
+    const blocked = this.admit(task, 'reviewer');
     if (blocked) throw new Error(`reviewer held: ${blocked.note}`);
     const e = task.evidence, cwd = e?.kind === 'commit' ? e.repo : attempt.clone ?? this.deps.cwd();
     const { model, thinking } = task.reviewer;
@@ -170,6 +208,17 @@ export class Swarm {
       ? [relayTool(this), ...memoryTools(() => this.relayStore())]
       : binding.role === 'worker' ? workerTools(this, binding.task!, binding.attempt!, cwd) : reviewerTools(this, binding.task!, binding.attempt!),
     report: (info: RunInfo, text: string) => this.ended(info, text),
+    /** Every request of a board run asks the limit first; a refusal blocks its task (or tells the owner, for the relay) and the
+     * request never goes out. */
+    runtime: async (binding: BoardBinding, _id: string) => {
+      if (!this.deps.runtime) throw new Error('No model runtime for board runs.');
+      return gatedRuntime(await this.deps.runtime(), () => {
+        const board = this.open(), task = binding.task ? board.state.tasks.get(binding.task) : undefined, block = this.spend?.check(task);
+        if (!block) return undefined;
+        if (task && task.state !== 'accepted' && task.state !== 'cancelled' && task.state !== 'blocked') board.do('system', { type: 'block', task: task.id, reason: block.reason, note: block.note });
+        return block.note;
+      });
+    },
     message: (info: RunInfo, text: string) => {
       const b = info.board!;
       if (b.role === 'orchestrator') throw new Error('The orchestrator escalates with board escalate.');
@@ -200,7 +249,7 @@ export class Swarm {
     for (const message of messages.slice(1)) logMessage(memory, message);
   }
   async close() {
-    this.closed = true;
+    this.closed = true; this.dog?.stop();
     await this.serial.run(async () => {});
     await this.relayMemory?.close();
   }

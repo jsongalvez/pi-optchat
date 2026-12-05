@@ -42,7 +42,9 @@ import { createHandoffSummarizer } from './handoff.ts';
 import { mainTitle, TabTitle } from './title.ts';
 import { showModelPicker, showSettings } from './settings-page.ts';
 import { showMenu } from './menu.ts';
-import { Swarm } from './board/swarm.ts';
+import { RELAY_MEMORY, Swarm } from './board/swarm.ts';
+import { randomUUID } from 'node:crypto';
+import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { boardDirectory } from './board/board.ts';
 import { leadTool } from './board/tools.ts';
 import { readSettings, relayChoice } from './board/settings.ts';
@@ -323,11 +325,16 @@ export default function optchat(pi: ExtensionAPI) {
       const swarm: Swarm = new Swarm({ profileDirectory: dir, children: () => children, lead: text => deliverReport(text, { once: true }),
         userSaid: words => children.gate.userSaid(words), cwd: () => config.project && existsSync(config.project) ? config.project : ctx.cwd,
         relayModel: () => relayChoice(boardDirectory(dir), ctx.modelRegistry), warn: text => ctx.ui.notify(`Swarm: ${text}`, 'warning'),
-        compress: createCompressor(ctx.modelRegistry, () => config.compactor, { onUsage: message => usage.compression(message, 'compactor', sessionId), accepted: () => config.summaryAcceptBytes }),
+        // The relay's summaries count toward the swarm's spend (metered; admission, not the per-request gate, limits them).
+        compress: createCompressor(ctx.modelRegistry, () => config.compactor, { onUsage: message => usage.add({ id: randomUUID(), date: new Date().toISOString(), role: 'compactor', session: sessionId,
+          runId: RELAY_MEMORY, provider: message.provider, model: message.model, usage: message.usage }), accepted: () => config.summaryAcceptBytes }),
+        usage: () => usage.entries,
+        // What Pi's SDK makes for a session by default, made here so the swarm can gate it.
+        runtime: () => ModelRuntime.create(),
         workspace: lazyWorkspace(() => swarm.open(), () => readSettings(boardDirectory(dir))) });
       const children = new Children(memory, ctx.modelRegistry, () => config.subagent, loaded => profileRules(dir, config.project, loaded),
         deliverReport, text => ctx.ui.notify(text, 'error'), dir, { parentSession: sessionId, usage, builtins: () => loadedBuiltins(pi), settings: () => config, hold: holdReports, skills: () => skills,
-          board: { tools: (b, id, cwd) => swarm.hooks.tools(b, id, cwd), report: (info, text) => swarm.hooks.report(info, text), message: (info, text) => swarm.hooks.message(info, text) },
+          board: { tools: (b, id, cwd) => swarm.hooks.tools(b, id, cwd), report: (info, text) => swarm.hooks.report(info, text), message: (info, text) => swarm.hooks.message(info, text), runtime: (b, id) => swarm.hooks.runtime(b, id) },
           summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, message => usage.compression(message, 'compactor', sessionId)) });
       const loggedReports = new Set(memory.root.map(e => e.receipt));
       // Reports a crash held back with their unfinished siblings are delivered now, as they are.
@@ -355,7 +362,7 @@ export default function optchat(pi: ExtensionAPI) {
       // Background commands an earlier Pi started report once the subagents that own them are back, so their reports reach them.
       void resumed.then(() => { if (active?.children === children) children.background.watch(); });
       // A board left by an earlier Pi: deliver what it still owes once its runs are back.
-      if (existsSync(join(boardDirectory(dir), 'board.jsonl'))) void resumed.then(() => { if (active?.swarm === swarm) { swarm.open(); swarm.kick(); status(ctx); } });
+      if (existsSync(join(boardDirectory(dir), 'board.jsonl'))) void resumed.then(() => { if (active?.swarm === swarm) { swarm.recover(); status(ctx); } });
       setImmediate(() => { if (active?.memory === memory && !pendingImport(dir)) for (const r of queuedReports) sendReport(r); });
     } catch (error) {
       await closeWindows?.(); closeWindows = undefined;

@@ -75,7 +75,7 @@ interface Options { parentSession?: string; usage?: UsageLedger; createSession?:
   /** The swarm board's side of runs it started (src/board/swarm.ts): their extra tools, where their reports and mid-run messages go
    * (never to the main agent), and the model runtime every request of theirs passes through (spend.ts). */
   board?: { tools(binding: BoardBinding, id: string, cwd: string): ToolDefinition[]; report(info: RunInfo, text: string): Promise<void> | void;
-    message(info: RunInfo, text: string): Promise<void> | void; runtime?(binding: BoardBinding, id: string): NonNullable<Parameters<typeof createAgentSession>[0]>['modelRuntime'] } }
+    message(info: RunInfo, text: string): Promise<void> | void; runtime?(binding: BoardBinding, id: string): Promise<unknown> } }
 
 // Subagents load the user's installed extensions, except any copy of OptChat itself: they get memory tools directly and must not open a profile.
 const packageName = (path: string): string | undefined => {
@@ -435,7 +435,7 @@ export class Children {
       model: o.model, thinkingLevel: o.thinking, sessionManager: o.sessionManager,
       customTools: [...viewless ? [] : [...memoryTools(() => this.memory, run => this.transcript(run, id)), ...(memorySearch ? [searchTool(() => this.memory)] : [])], ...(delegates ? [...this.delegationTools(id, directory, subagentLevels, maxAgents), modelsTool(() => this)] : []), this.parentTool(id, parentId, connected, o.board),
         backgroundTool(args => this.startBackground(args, directory, id)), ...(o.board && this.options.board ? this.options.board.tools(o.board, id, directory) : [])],
-      ...(o.board && this.options.board?.runtime ? { modelRuntime: this.options.board.runtime(o.board, id) } : {}),
+      ...(o.board && this.options.board?.runtime ? { modelRuntime: await this.options.board.runtime(o.board, id) as NonNullable<Parameters<typeof createAgentSession>[0]>['modelRuntime'] } : {}),
       excludeTools: delegates ? [] : ['spawn', 'tell', 'models'],
     });
     // Callers track the session only after this returns: clean up here if its extensions fail to start.
@@ -810,7 +810,8 @@ export class Children {
         if (!this.history.records.get(run.parentId)?.cutOff && !this.running.has(run.parentId)) { orphans.push(`${run.id} (under ${run.parentId})`); drop(run); }
         continue;
       }
-      try { await this.track(this.resume(id, RESTARTED)); resumed.push(id); }
+      // A board run is the board's: it resumes, but the main agent is not told (the watchdog reconciles it).
+      try { await this.track(this.resume(id, RESTARTED)); if (!run.board) resumed.push(id); }
       catch (error) {
         const still = current(id);
         if (!still) continue; // Resumed by someone else meanwhile.
