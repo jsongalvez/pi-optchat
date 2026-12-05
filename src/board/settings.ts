@@ -32,9 +32,13 @@ export interface SwarmSettings {
   reserveUsd?: number;
   /** Per repository path: commands for a fresh clone (bootstrap), after a merge (derive) and before a push (test). */
   repos?: Record<string, RepoCommands>;
+  /** Extra opencode model ids (without 'opencode/') that cost nothing; ids ending -free always count. Such workers skip the quota stop. */
+  freeModels?: string[];
+  /** Most opencode workers running at once. */
+  opencodeConcurrency: number;
 }
 export const DEFAULTS: SwarmSettings = { silentMinutes: 20, fenceMinutes: 90, minFreeGb: 3, quotaStopPercent: 90, quotaMaxAgeMinutes: 30,
-  quotaServices: { anthropic: 'claude', 'opencode-go': 'go', 'openai-codex': 'plus' }, cloneRoot: '/mnt/data/swarm-clones', watchSeconds: 60 };
+  quotaServices: { anthropic: 'claude', 'opencode-go': 'go', 'openai-codex': 'plus' }, cloneRoot: '/mnt/data/swarm-clones', watchSeconds: 60, opencodeConcurrency: 2 };
 
 const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 export function readSettings(boardDir: string): SwarmSettings {
@@ -43,9 +47,11 @@ export function readSettings(boardDir: string): SwarmSettings {
   const saved: unknown = JSON.parse(readFileSync(file, 'utf8'));
   if (!record(saved)) throw new Error(`${file} is not a JSON object.`);
   for (const [k, v] of Object.entries(saved)) {
-    const expected = k === 'relay' || k === 'worker' || k === 'reviewer' || k === 'repos' || k === 'quotaServices' ? 'object' : k === 'capUsd' || k === 'reserveUsd' ? 'number' : k === 'quotaCommand' ? 'string' : k in DEFAULTS ? typeof (DEFAULTS as unknown as Record<string, unknown>)[k] : undefined;
+    const expected = k === 'relay' || k === 'freeModels' || k === 'worker' || k === 'reviewer' || k === 'repos' || k === 'quotaServices' ? 'object' : k === 'capUsd' || k === 'reserveUsd' ? 'number' : k === 'quotaCommand' ? 'string' : k in DEFAULTS ? typeof (DEFAULTS as unknown as Record<string, unknown>)[k] : undefined;
     if (!expected) throw new Error(`${file}: unknown setting ${k}.`);
     if (typeof v !== expected || v === null) throw new Error(`${file}: ${k} must be a ${expected}.`);
+    if (k === 'freeModels' && (!Array.isArray(v) || v.some(x => typeof x !== 'string'))) throw new Error(`${file}: freeModels must be a list of model ids.`);
+    if (k === 'opencodeConcurrency' && (!Number.isInteger(v) || (v as number) < 1)) throw new Error(`${file}: opencodeConcurrency must be a whole number of at least 1.`);
     if (k === 'worker' || k === 'reviewer') {
       const { model, thinking } = v as Record<string, unknown>;
       if (typeof model !== 'string' || !/^[^/\s]+\/\S+$/.test(model)) throw new Error(`${file}: ${k}.model must be provider/id.`);

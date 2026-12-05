@@ -9,13 +9,14 @@ export const RELAY_RULES = `You are the swarm orchestrator: a light relay betwee
 - Escalate to the lead only what needs the lead or the owner; owner decisions go in as to-dos. Never ask the lead to relay worker results.
 - Workers' questions to you arrive here; answer with guide. Never poll or wait: the board wakes you when something changes.`;
 
-export function workerBrief(task: Task, brief: string) {
+export function workerBrief(task: Task, brief: string, headless = false) {
   const a = task.attempts.at(-1)!;
   return [`You are a worker on the swarm board: task ${task.id}, attempt #${a.n}: ${task.title}.`, `Goal: ${task.goal}`, `Brief: ${brief}`,
     ...task.skill ? [`Method: open the skill ${task.skill} and follow it.`] : [],
     ...a.clone ? [`Your own clone is ${a.clone} at base ${a.base}. Work and commit there (git add, git commit); never push, and never touch other checkouts.`,
       `You may change: ${task.owned.join(', ') || 'anything in the clone'}.${task.derived.length ? ` Regenerated at integration (do not hand-edit): ${task.derived.join(', ')}.` : ''}`] : [],
-    'When done, call board_submit with your evidence (a commit, a file you wrote, or a no-change verdict with its reason). Empty commits are refused. tell_parent reaches the orchestrator; board_ask asks another live task\'s worker. You cannot assign work, change budgets or approve anything.',
+    ...headless ? ['When done, commit your work in your clone and finish with a one-line summary. The board submits your latest commit itself; you have no board tools. Empty commits are refused.'] : [
+    'When done, call board_submit with your evidence (a commit, a file you wrote, or a no-change verdict with its reason). Empty commits are refused. tell_parent reaches the orchestrator; board_ask asks another live task\'s worker. You cannot assign work, change budgets or approve anything.'],
   ].join('\n\n');
 }
 export function reviewerBrief(task: Task, item: string) {

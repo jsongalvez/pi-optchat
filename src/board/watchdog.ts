@@ -34,6 +34,15 @@ export class Watchdog {
     for (const task of open) {
       const a = task.attempts.at(-1);
       if (!a || (a.state !== 'running' && a.state !== 'silent')) continue;
+      if (a.run?.startsWith('oc-')) { // headless free opencode worker: its process, not a Pi run
+        const proc = this.deps.swarm.opencodeLive.get(a.run);
+        if (!proc) { board.do('system', { type: 'attempt_end', task: task.id, attempt: a.n, outcome: 'failed', note: `its opencode process ${a.run} is gone` }); did.push(`ended ${task.id}#${a.n}`); continue; }
+        const quiet = now - Math.max(Date.parse(a.progress), proc.updated);
+        if (a.state === 'silent' && proc.updated > Date.parse(a.progress) && now - proc.updated < s.silentMinutes * 60_000) { board.do('system', { type: 'progress', task: task.id, attempt: a.n }); did.push(`progress ${task.id}#${a.n}`); }
+        else if (quiet > s.fenceMinutes * 60_000) { board.do('system', { type: 'fence', task: task.id, attempt: a.n, reason: `no progress for ${Math.round(quiet / 60_000)} minutes` }); proc.proc.kill(); did.push(`fenced ${task.id}#${a.n}`); }
+        else if (a.state === 'running' && quiet > s.silentMinutes * 60_000) { board.do('system', { type: 'silent', task: task.id, attempt: a.n }); did.push(`silent ${task.id}#${a.n}`); }
+        continue;
+      }
       const live = a.run ? children.live(a.run) : undefined, record = a.run ? children.history.records.get(a.run) : undefined;
       if (!a.run) {
         if (now - Date.parse(a.started) > UNBOUND_MS) { board.do('system', { type: 'fence', task: task.id, attempt: a.n, reason: 'no run was started for it (Pi stopped between claim and start?)' }); did.push(`fenced ${task.id}#${a.n}: unbound`); }

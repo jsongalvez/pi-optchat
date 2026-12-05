@@ -47,7 +47,9 @@ function quotaFor(q: QuotaReading, provider: string | undefined, services: Recor
 export class Spend {
   private quota: { reading?: QuotaReading; checked: number } = { checked: 0 };
   constructor(private readonly board: () => Board, private readonly usage: () => readonly UsageEntry[], private readonly settings: () => SwarmSettings,
-    private readonly runTask: (runId: string) => string | undefined, private readonly now = () => Date.now()) {}
+    private readonly runTask: (runId: string) => string | undefined, private readonly now = () => Date.now(),
+    /** Receipts of free opencode runs: $0, counted by tokens; a run without a count shows as unknown, never as zero tokens. */
+    private readonly free: () => readonly { task: string; tokens?: { input: number; output: number } }[] = () => []) {}
   /** What each task's runs spent, from the usage ledger. */
   byTask() {
     const totals = new Map<string, Spent>();
@@ -58,6 +60,10 @@ export class Spend {
       const tokens = e.usage.input + e.usage.output + e.usage.cacheRead + e.usage.cacheWrite;
       t.tokens += tokens; t.cacheRead += e.usage.cacheRead; t.usd += e.usage.cost.total;
       if (tokens > 0 && e.usage.cost.total === 0) t.unknown++;
+    }
+    for (const r of this.free()) {
+      const t = totals.get(r.task) ?? zero(); totals.set(r.task, t);
+      if (r.tokens) t.tokens += r.tokens.input + r.tokens.output; else t.unknown++;
     }
     return totals;
   }
@@ -73,13 +79,13 @@ export class Spend {
     return this.quota.reading;
   }
   /** Why a new run, or another request of a running one, may not go ahead now; undefined when it may. */
-  check(task: Task | undefined, { starting = false, provider }: { starting?: boolean; provider?: string } = {}): Block | undefined {
+  check(task: Task | undefined, { starting = false, provider, free = false }: { starting?: boolean; provider?: string; free?: boolean } = {}): Block | undefined {
     const s = this.settings();
     if (starting) for (const path of [s.cloneRoot, '/']) {
       const free = freeGb(path);
       if (free < s.minFreeGb) return { reason: 'disk', note: `${free.toFixed(1)} GB free on ${path}, under the ${s.minFreeGb} GB limit.` };
     }
-    if (s.quotaCommand) {
+    if (s.quotaCommand && !free) { // A verified free opencode run uses no subscription: only disk and the board's own caps apply.
       const q = this.quotaReading();
       if (!q) return { reason: 'meter_unreadable', note: `The quota command gave no reading: ${s.quotaCommand}` };
       const age = (this.now() - Date.parse(q.at)) / 60_000;

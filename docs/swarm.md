@@ -19,3 +19,14 @@ Every model request of a board run (worker, reviewer, orchestrator, and their in
 
 ## Files
 `swarm/board.jsonl` (the record; append-only), `swarm/tasks.json` (derived view), `swarm/relay/` (the orchestrator's memory), `swarm/settings.json`.
+
+## Free opencode workers
+
+A task whose worker model is `opencode/<id>` runs as a headless `opencode run -m opencode/<id>#<variant> --format json --auto <brief>` (variant: the task's thinking, else `max`) with cwd = the task's clone. Opt-in per task; repository tasks only.
+
+- Only an exact free model runs: id ends `-free`, or is in settings `freeModels` (list of ids), and `opencode models` lists exactly `opencode/<id>`. Anything else is refused before claim; no paid substitute.
+- The worker has no board tools. It commits in its clone; when the process exits 0 the board submits that commit itself (same evidence checks as a Pi worker). Exit non-zero or no commit: the attempt fails and the task goes back to the orchestrator.
+- Free runs skip the subscription quota stop only. Disk stop, swarm and task caps, silent/fence timers and the clone rules still apply.
+- Cost: $0, tier `free`; input/output tokens are summed from opencode's `step_finish` events and kept in `swarm/opencode-receipts.jsonl`. No count in the output: shown as unknown, never zero.
+- `opencodeConcurrency` (default 2) caps running opencode workers; it is not raised automatically.
+- Live check 2026-12-05 (synthetic repo, two at once, tinsel-alpha-free#max): both committed and submitted in 13 s, about 26.5k input / 100 output tokens each, no rate limit seen.

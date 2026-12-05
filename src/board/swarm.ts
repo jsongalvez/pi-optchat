@@ -20,6 +20,8 @@ import { leadTool, relayTool, reviewerTools, workerTools } from './tools.ts';
 import type { Delivery, Task } from './types.ts';
 import { RELAY_RULES, reviewerBrief, workerBrief } from './prompts.ts';
 import { readSettings, roleChoice } from './settings.ts';
+import { appendReceipt, assertListed, freeOpencodeId, OPENCODE_PREFIX, parseTokens, readReceipts, startOpencode, type Live } from './opencode.ts';
+import { buildEvidence } from './evidence.ts';
 import { COVERAGE, gatedRuntime, providerOf, Spend, type Block } from './spend.ts';
 import { Watchdog } from './watchdog.ts';
 import type { UsageEntry } from '../usage.ts';
@@ -66,8 +68,10 @@ export class Swarm {
   private spend: Spend | undefined;
   private dog: Watchdog | undefined;
   constructor(private readonly deps: SwarmDeps) {
-    if (deps.usage) this.spend = new Spend(() => this.open(), deps.usage, () => this.settings(), run => this.runTask(run));
+    if (deps.usage) this.spend = new Spend(() => this.open(), deps.usage, () => this.settings(), run => this.runTask(run), undefined, () => readReceipts(this.dir));
   }
+  /** Live headless opencode workers by their run name ('oc-<task>#<n>'): not Pi runs, so the watchdog asks here. */
+  readonly opencodeLive = new Map<string, Live>();
   settings() { return readSettings(this.dir); }
   /** The task a run's spend counts toward; the relay's runs and its summaries count toward the swarm as '(orchestrator)'. */
   private runTask(run: string) {
@@ -81,7 +85,7 @@ export class Swarm {
   admit(task: Task | undefined, role: BoardBinding['role'], model?: string): Block | undefined {
     if (role !== 'orchestrator') model = roleChoice(this.dir, role, { model }, task?.[role]).model;
     else model ??= this.deps.relayModel().model;
-    return this.spend?.check(task, { starting: true, provider: model ? providerOf(model) : this.deps.subagentProvider?.() });
+    return this.spend?.check(task, { starting: true, provider: model ? providerOf(model) : this.deps.subagentProvider?.(), free: role === 'worker' && !!freeOpencodeId(model, this.settings()) });
   }
   get relayBusy() { return this.relayRun !== undefined; }
   watchdog() {
@@ -196,6 +200,8 @@ export class Swarm {
     // A hold the owner gave after this task was queued stops it here, before anything is claimed or spent.
     const held = this.ownerRefusal([...briefPhases(`${task.goal}\n${brief}`), ...task.repo ? ['build' as const] : []], task.auth);
     if (held) throw new BoardRefusal(held);
+    const chosen = roleChoice(this.dir, 'worker', run, task.worker);
+    if (chosen.model.startsWith(OPENCODE_PREFIX)) return this.startOpencode(task, brief, chosen);
     const blocked = this.admit(task, 'worker', run.model);
     if (blocked) { board.do('system', { type: 'block', task: id, reason: blocked.reason, note: blocked.note }); return `Not started: ${blocked.note}`; }
     if (task.repo && !this.deps.workspace) throw new BoardRefusal('Repository tasks need worker clones, which this Pi has not set up.');
@@ -212,6 +218,43 @@ export class Swarm {
       board.do('system', { type: 'attempt_end', task: id, attempt: n, outcome: 'failed', note: `could not start: ${String(error)}` });
       throw error;
     }
+  }
+  /** A free opencode worker: the same claim, clone, limits and submission as a Pi worker, but a headless process; it fails closed
+   * (nothing claimed) unless the exact free model is listed by opencode. */
+  private async startOpencode(task: Task, brief: string, chosen: { model: string; thinking?: string }) {
+    const board = this.open(), settings = this.settings(), id = freeOpencodeId(chosen.model, settings);
+    if (!id) throw new BoardRefusal(`${chosen.model} is not a free opencode model (id ending -free, or in settings freeModels); only free ones run, never a paid substitute.`);
+    if (!task.repo || !this.deps.workspace) throw new BoardRefusal('An opencode worker needs a repository task and worker clones.');
+    try { assertListed(id); } catch (e) { throw new BoardRefusal(`${String(e instanceof Error ? e.message : e)}; not started.`); }
+    if (this.opencodeLive.size >= settings.opencodeConcurrency) return `Not started: ${this.opencodeLive.size} opencode workers already run (setting opencodeConcurrency ${settings.opencodeConcurrency}).`;
+    const blocked = this.admit(task, 'worker', chosen.model);
+    if (blocked) { board.do('system', { type: 'block', task: task.id, reason: blocked.reason, note: blocked.note }); return `Not started: ${blocked.note}`; }
+    const n = task.attempts.length + 1, space = this.deps.workspace.prepare(task, n);
+    board.do('orchestrator', { type: 'claim', task: task.id, ...space });
+    const name = `oc-${task.id}#${n}`;
+    try {
+      const { live, done } = startOpencode(id, chosen.thinking ?? 'max', workerBrief(board.state.tasks.get(task.id)!, brief, true), space.clone);
+      this.opencodeLive.set(name, live);
+      board.do('system', { type: 'bind', task: task.id, attempt: n, run: name });
+      void done.then(r => this.opencodeEnded(task.id, n, name, `${OPENCODE_PREFIX}${id}`, r)).catch(e => this.deps.warn(`opencode end: ${String(e)}`));
+      return `Started ${task.id}#${n} as ${name} (free tier).`;
+    } catch (error) {
+      board.do('system', { type: 'attempt_end', task: task.id, attempt: n, outcome: 'failed', note: `could not start: ${String(error)}` });
+      throw error;
+    }
+  }
+  private opencodeEnded(taskId: string, n: number, name: string, model: string, r: { code: number | null; out: string }) {
+    this.opencodeLive.delete(name);
+    const board = this.open(), task = board.state.tasks.get(taskId), attempt = task?.attempts[n - 1];
+    appendReceipt(this.dir, { task: taskId, attempt: n, model, tier: 'free', usd: 0, tokens: parseTokens(r.out), exit: r.code, at: board.date().toISOString() });
+    if (!task || !attempt || (attempt.state !== 'running' && attempt.state !== 'silent')) return; // fenced or cancelled meanwhile: nothing it did counts
+    try {
+      if (r.code !== 0) throw new BoardRefusal(`opencode exited ${r.code}: ${r.out.slice(-600)}`);
+      board.do(workerActor(taskId, n), { type: 'submit', task: taskId, attempt: n, evidence: buildEvidence(task, { kind: 'commit', repo: attempt.clone }, attempt.base, attempt.clone!) });
+    } catch (error) {
+      board.do('system', { type: 'attempt_end', task: taskId, attempt: n, outcome: 'failed', note: `opencode worker ended without a submission: ${String(error instanceof Error ? error.message : error)}`.slice(0, 1500) });
+    }
+    this.kick();
   }
   private async startReviewer(d: Delivery) {
     const board = this.open(), task = d.task ? board.state.tasks.get(d.task) : undefined, attempt = task && current(task);
