@@ -72,7 +72,8 @@ export class Swarm {
     return b ? b.task ?? RELAY_TASK : undefined;
   }
   /** Why a new run may not start now (disk, its own model's quota, caps); undefined when it may. 'model' is the run's provider/id
-   * when the caller already chose it; else the role's model on the task (or the relay's), else the profile's subagent model. */
+   * when the caller already chose it; else a worker's or reviewer's model is the task's, else the settings' worker/reviewer, else Sonnet
+   * (roleChoice); the relay's is its own. The profile's subagent model is used only if a role's model cannot be determined. */
   admit(task: Task | undefined, role: BoardBinding['role'], model?: string): Block | undefined {
     if (role !== 'orchestrator') model = roleChoice(this.dir, role, { model }, task?.[role]).model;
     else model ??= this.deps.relayModel().model;

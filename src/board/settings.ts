@@ -36,6 +36,7 @@ export interface SwarmSettings {
 export const DEFAULTS: SwarmSettings = { silentMinutes: 20, fenceMinutes: 90, minFreeGb: 3, quotaStopPercent: 90, quotaMaxAgeMinutes: 30,
   quotaServices: { anthropic: 'claude', 'opencode-go': 'go', 'openai-codex': 'plus' }, cloneRoot: '/mnt/data/swarm-clones', watchSeconds: 60 };
 
+const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 export function readSettings(boardDir: string): SwarmSettings {
   const file = join(boardDir, 'settings.json');
   if (!existsSync(file)) return { ...DEFAULTS };
@@ -45,6 +46,11 @@ export function readSettings(boardDir: string): SwarmSettings {
     const expected = k === 'relay' || k === 'worker' || k === 'reviewer' || k === 'repos' || k === 'quotaServices' ? 'object' : k === 'capUsd' || k === 'reserveUsd' ? 'number' : k === 'quotaCommand' ? 'string' : k in DEFAULTS ? typeof (DEFAULTS as unknown as Record<string, unknown>)[k] : undefined;
     if (!expected) throw new Error(`${file}: unknown setting ${k}.`);
     if (typeof v !== expected || v === null) throw new Error(`${file}: ${k} must be a ${expected}.`);
+    if (k === 'worker' || k === 'reviewer') {
+      const { model, thinking } = v as Record<string, unknown>;
+      if (typeof model !== 'string' || !/^[^/\s]+\/\S+$/.test(model)) throw new Error(`${file}: ${k}.model must be provider/id.`);
+      if (typeof thinking !== 'string' || !THINKING.includes(thinking)) throw new Error(`${file}: ${k}.thinking must be one of ${THINKING.join(', ')}.`);
+    }
   }
   return { ...DEFAULTS, ...saved } as SwarmSettings;
 }

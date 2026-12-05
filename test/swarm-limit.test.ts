@@ -12,7 +12,7 @@ import { Children } from '../src/agents.ts';
 import { Memory } from '../src/memory.ts';
 import { UsageLedger, emptyUsage } from '../src/usage.ts';
 import { textContent } from '../src/transcript.ts';
-import { roleChoice } from '../src/board/settings.ts';
+import { readSettings, roleChoice } from '../src/board/settings.ts';
 import { Swarm } from '../src/board/swarm.ts';
 import { boardDirectory } from '../src/board/board.ts';
 
@@ -81,6 +81,50 @@ test('a worker that reaches its task cap is stopped before its next request, and
   assert.equal(board.state.tasks.get('t1')!.blocked?.reason, 'spend_cap');
   assert.equal(swarm.view().tasks.find(t => t.id === 't1')?.cost?.usd, 2, 'the spend that tripped the cap is on the board');
   await children.close(); await swarm.close(); await memory.close();
+});
+
+test('a present worker/reviewer settings object with a missing model or thinking is refused at the read, before any claim or spawn', () => {
+  const board = join(mkdtempSync(join(tmpdir(), 'swarm-bad-')), 'board');
+  mkdirSync(board, { recursive: true });
+  for (const bad of [{ worker: {} }, { reviewer: { thinking: 'medium' } }, { worker: { model: 'a/b' } }, { worker: { model: 'noprovider', thinking: 'low' } }, { reviewer: { model: 'a/b', thinking: 'loud' } }]) {
+    writeFileSync(join(board, 'settings.json'), JSON.stringify(bad));
+    assert.throws(() => readSettings(board), /worker|reviewer/, JSON.stringify(bad));
+    assert.throws(() => roleChoice(board, 'worker', {}), /worker|reviewer/);
+  }
+});
+
+test('workers and pending reviewers are spawned with the role default: unset -> Sonnet medium, settings, explicit overrides (captured args, no model call)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'swarm-spawn-')), profile = join(dir, 'profile'), settings = join(boardDirectory(profile), 'settings.json');
+  mkdirSync(boardDirectory(profile), { recursive: true });
+  const spawned: any[] = [];
+  const children = { spawnBound: async (input: any) => { spawned.push(input); return `run${spawned.length}`; }, history: { records: new Map() }, working: [], close: async () => {} } as unknown as Children;
+  const swarm = new Swarm({ profileDirectory: profile, children: () => children, lead: async () => {}, userSaid: () => true, compress: async s => s.source, cwd: () => dir, relayModel: () => ({}), warn: () => {} });
+  const board = swarm.open();
+  board.do('lead', { type: 'authorize', id: 'a1', words: 'go', scope: 's', operations: ['research'], policy: 'v1' });
+  const make = (id: string, extra: object = {}) => board.do('lead', { type: 'create', task: { id, auth: 'a1', title: id, goal: 'g', ...extra } });
+  const submitted = async (id: string) => {
+    const t = board.state.tasks.get(id)!, n = t.attempts.length;
+    board.do(`worker:${id}#${n}` as any, { type: 'submit', task: id, attempt: n, evidence: { kind: 'no_change', reason: 'x' } });
+    const d = [...board.state.deliveries.values()].find(x => x.to === `reviewer:${id}` && !board.state.acked.has(x.id))!;
+    await (swarm as any).startReviewer(d);
+  };
+  const sonnet = { model: 'anthropic/claude-sonnet-5-5', thinking: 'medium' };
+  const pick = (s: any) => ({ model: s.model, thinking: s.thinking });
+  make('t1'); make('t2', { worker: { model: 'x/w', thinking: 'high' }, reviewer: { model: 'x/r', thinking: 'low' } });
+  await swarm.startWorker('t1', 'b', {}); await submitted('t1');
+  assert.deepEqual([pick(spawned[0]), pick(spawned[1])], [sonnet, sonnet], 'unset settings: Sonnet medium for worker and pending reviewer');
+  await swarm.startWorker('t2', 'b', {}); await submitted('t2');
+  assert.deepEqual([pick(spawned[2]), pick(spawned[3])], [{ model: 'x/w', thinking: 'high' }, { model: 'x/r', thinking: 'low' }], 'task overrides');
+  writeFileSync(settings, JSON.stringify({ worker: { model: 'opencode-go/w', thinking: 'low' }, reviewer: { model: 'opencode-go/r', thinking: 'high' } }));
+  make('t3'); await swarm.startWorker('t3', 'b', {}); await submitted('t3');
+  assert.deepEqual([pick(spawned[4]), pick(spawned[5])], [{ model: 'opencode-go/w', thinking: 'low' }, { model: 'opencode-go/r', thinking: 'high' }], 'valid settings');
+  make('t4'); await swarm.startWorker('t4', 'b', { model: 'y/z', thinking: 'max' });
+  assert.deepEqual(pick(spawned[6]), { model: 'y/z', thinking: 'max' }, 'start-time override');
+  writeFileSync(settings, JSON.stringify({ worker: {} })); make('t5');
+  await assert.rejects(async () => swarm.startWorker('t5', 'b', {}), /worker/);
+  assert.equal(spawned.length, 7, 'refused before spawn');
+  assert.equal(board.state.tasks.get('t5')!.attempts.length, 0, 'refused before claim');
+  await swarm.close();
 });
 
 test('a task with no model gets the settings default (Sonnet when unset), never the profile subagent model; explicit choices win', async () => {
