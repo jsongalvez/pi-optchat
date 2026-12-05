@@ -32,7 +32,8 @@ const durableTool = <P extends TSchema>(tool: {
   execute: (callId: string, args: Static<P>) => Promise<{ content: ToolExecutionResult['output'] }>;
 }) => defineTool({
   name: tool.name, description: tool.description, parameters: tool.parameters, replay: 'safe',
-  execute: async (args, api) => ({ output: (await tool.execute(api.callId, args)).content }),
+  // Durable types args with pi-schema's Static since 1.5; the JSON is the same as TypeBox's.
+  execute: async (args, api) => ({ output: (await tool.execute(api.callId, args as Static<P>)).content }),
 });
 
 export interface OptChatOptions {
@@ -260,7 +261,7 @@ export function optchat({ memory, conversation: id = ROOT_CONVERSATION_ID, promp
       name: 'optchat',
       tools,
       sections: [section('optchat', ({ conversationId }) => conversationId === id ? text : childPrompt, { tag: false })],
-      hooks: [hook(GenerationTask, { beforeRequest }), hook(ToolTask, { afterTool }), hook(CompactionTask, { beforeCompact: (_compaction, api) => api.conversationId === id ? { decline: true } : undefined })],
+      hooks: [hook(GenerationTask, { beforeRequest }), hook(ToolTask, { afterTool }), hook(CompactionTask, { beforeCompact: (_compaction, api) => api.conversationId === id ? { kind: 'decline' as const } : undefined })],
       tasks: [Remember],
     }),
     /** The first input of a child conversation that sees OptChat's memory as the conversation's next request would: the view (with
@@ -280,9 +281,9 @@ export function optchat({ memory, conversation: id = ROOT_CONVERSATION_ID, promp
     /** Starts following the conversation, and resets it now if a run ended before a restart. Returns a function that stops. */
     attach(harness: Harness, ctx: Context) {
       attached.set(harness, ctx);
-      const stop = harness.subscribeCommits(() => void schedule());
+      const observation = harness.observeCommits({ advance: () => void schedule(), end: () => {} });
       void schedule();
-      return stop;
+      return () => observation.detach();
     },
   };
 }

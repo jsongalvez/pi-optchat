@@ -55,7 +55,7 @@ async function open(file: string, replies: FauxResponseStep[], compress: Compres
   for (const extension of extensions(memoryExtension)) registry.install(extension);
   const harness = await Harness.open(await SqliteStorage.open(db, { prefix: 'pi_' }),
     { models: withCacheMarks(models), registry, settings: { compaction: { enabled: false }, afterFailedRun: 'continue' },
-      onReport: (error, info) => { if (info.type === 'task_faulted' || info.type === 'task_parked') fault(error); } }, context);
+      onReport: report => { if (report.kind === 'task_faulted') fault(report.error); } }, context);
   const root = await harness.root(context, { agent: { model: { provider: faux.provider.id, modelId: faux.getModel().id } } });
   memoryExtension.attach(harness, context);
   importer.attach(harness, context);
@@ -628,13 +628,13 @@ test('an import saves its progress, so restarts over a long one don\'t park it',
   summaries.hold(15);
   await agent.importer.start(Array.from({ length: 400 }, (_, n) => old(n)), 'rebuild');
   try {
-    // Pi Durable parks a task cut off 5 times without progress: crash 8 times, each after fewer summaries than one checkpoint's
+    // Pi Durable ends (faults) a task cut off 5 times without progress: crash 8 times, each after fewer summaries than one checkpoint's
     // worth, so only progress carried across runs saves it.
     for (let crash = 1; crash <= 8; crash++) {
       const current = agent, made = summaries.made.length;
       const saved = async () => Number(JSON.stringify((await current.harness.inspect(context)).tasks).match(/"done":(\d+)/)?.[1] ?? 0);
       const before = await saved();
-      // A parked task fails the test here, through `activated`.
+      // A faulted task fails the test here, through `activated`.
       await Promise.race([until(() => summaries.made.length === made + 15), current.activated]);
       // Until the progress is saved, if this run saves any.
       const deadline = Date.now() + 300;

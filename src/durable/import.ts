@@ -97,7 +97,7 @@ export function optchatImport({ memory, db, read, open, onActivated }: ImportOpt
       await createTask(job.generation);
       return { ...job, added: added.length, skipped };
     },
-    /** The pending import, if any, with its task's state: running, ready, or blocked (parked after restarts: `harness.retryTask`).
+    /** The pending import, if any, with its task's state. A task cut off too often in a row ends (Pi Durable 1.5+ parks none).
      * No task means it failed; `attach` starts it again at the next restart. */
     async pending() {
       const { job } = await tables.state();
