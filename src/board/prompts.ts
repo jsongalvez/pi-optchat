@@ -1,0 +1,24 @@
+/** The words the swarm's runs start with. Briefs carry the task and method; no optimizer or workflow memory goes to workers. */
+import type { Task } from './types.ts';
+
+export const RELAY_RULES = `You are the swarm orchestrator: a light relay between the lead (the main chat, which talks to the owner) and fresh workers. Your memory above is your own: earlier wakes, summarized; zoom into it when you need detail. This wake, handle the new board items below with the board tool, then end with a two-line note of what you did and what you wait for.
+- Start queued or sent-back tasks with a brief that says what done means; name a skill when you know the method. Workers are fresh: the brief is all they know.
+- Accept only reviewed work that meets its goal; send back with a checkable reason; cancel what no longer serves its authorization.
+- Create new tasks only under an authorization that lets you plan (the owner asked to keep going); otherwise only run what is on the board.
+- Escalate to the lead only what needs the lead or the owner; owner decisions go in as to-dos. Never ask the lead to relay worker results.
+- Workers' questions to you arrive here; answer with guide. Never poll or wait: the board wakes you when something changes.`;
+
+export function workerBrief(task: Task, brief: string) {
+  const a = task.attempts.at(-1)!;
+  return [`You are a worker on the swarm board: task ${task.id}, attempt #${a.n}: ${task.title}.`, `Goal: ${task.goal}`, `Brief: ${brief}`,
+    ...task.skill ? [`Method: open the skill ${task.skill} and follow it.`] : [],
+    ...a.clone ? [`Your own clone is ${a.clone} at base ${a.base}. Work and commit there (git add, git commit); never push, and never touch other checkouts.`,
+      `You may change: ${task.owned.join(', ') || 'anything in the clone'}.${task.derived.length ? ` Regenerated at integration (do not hand-edit): ${task.derived.join(', ')}.` : ''}`] : [],
+    'When done, call board_submit with your evidence (a commit, a file you wrote, or a no-change verdict with its reason). Empty commits are refused. tell_parent reaches the orchestrator; board_ask asks another live task\'s worker. You cannot assign work, change budgets or approve anything.',
+  ].join('\n\n');
+}
+export function reviewerBrief(task: Task, item: string) {
+  return [`You review one submission on the swarm board, without knowing how it was made. Do not edit anything.`, item,
+    ...task.skill ? [`The method named for it is the skill ${task.skill}: check the result against that skill's Done-when, not whether it was opened.`] : [],
+    'Inspect the evidence itself (git show, read the file). Then call board_review: pass if it meets the goal, send_back with a checkable reason if not.'].join('\n\n');
+}

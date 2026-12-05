@@ -17,6 +17,8 @@ import { cachePayload } from './core/cache.ts';
 import { childInput } from './core/messages.ts';
 import { alive, runMessages, runsElsewhere, CUT_OFF, reportHead, RunHistory, isActiveRun, isRunning, transition, sessionMessages, savedSession, undelivered, sentText, queuedWindows, unqueueWindow, type ContextFrom, type Guidance, type MemoryFrom, type RemoteWindow, type RunInfo, type RunState, type FinishReason } from './runs.ts';
 import { UsageLedger } from './usage.ts';
+import type { BoardBinding } from './run-record.ts';
+import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { fullChat, refreshFraction, textContent } from './transcript.ts';
 import { Type, type Static } from 'typebox';
 import { result } from './core/tools.ts';
@@ -69,7 +71,11 @@ interface Options { parentSession?: string; usage?: UsageLedger; createSession?:
   /** How long a window may take to write its handoff before the compactor writes it; 5 minutes by default. */
   windowHandoffTimeout?: number;
   /** How often background commands an earlier Pi started are checked, in ms; 15 seconds by default. */
-  backgroundPoll?: number }
+  backgroundPoll?: number;
+  /** The swarm board's side of runs it started (src/board/swarm.ts): their extra tools, where their reports and mid-run messages go
+   * (never to the main agent), and the model runtime every request of theirs passes through (spend.ts). */
+  board?: { tools(binding: BoardBinding, id: string, cwd: string): ToolDefinition[]; report(info: RunInfo, text: string): Promise<void> | void;
+    message(info: RunInfo, text: string): Promise<void> | void; runtime?(binding: BoardBinding, id: string): NonNullable<Parameters<typeof createAgentSession>[0]>['modelRuntime'] } }
 
 // Subagents load the user's installed extensions, except any copy of OptChat itself: they get memory tools directly and must not open a profile.
 const packageName = (path: string): string | undefined => {
@@ -260,7 +266,12 @@ export class Children {
     const { ids, grouped } = await this.launch(tasks, cwd, signal, parentId);
     return `Started: ${ids.join(', ')}. ${grouped && ids.length > 1 ? 'Their reports will arrive together, as one message, once all of them have finished.' : 'Reports will arrive automatically.'}`;
   }
-  private async launch(tasks: Task[], cwd: string, signal: AbortSignal | undefined, parentId: string | undefined, connected = false) {
+  /** Starts one run for the swarm board: it reports to the board, not to the main agent. Returns its ID. */
+  async spawnBound(task: Task, cwd: string, binding: BoardBinding) {
+    if (!this.options.board) throw new Error('No swarm board is attached.');
+    return (await this.launch([task], cwd, undefined, undefined, false, binding)).ids[0];
+  }
+  private async launch(tasks: Task[], cwd: string, signal: AbortSignal | undefined, parentId: string | undefined, connected = false, binding?: BoardBinding) {
     for (const directory of tasks.map(t => taskDirectory(cwd, t.cwd))) if (!existsSync(directory) || !statSync(directory).isDirectory()) throw new Error(`No such directory: ${directory}`);
     const profile = this.choice();
     // Containment: a child spawned without the view keeps its own children without it too, so a viewless parent's helpers cannot
@@ -305,7 +316,7 @@ export class Children {
     if (this.closing) throw new Error('Profile is closing.');
     if (this.full(tasks.length)) throw new Error(`Profile limit: at most ${maxAgents} active agents, including parents and descendants. Reduce the batch or continue without delegating.`);
     const view = this.memory.render();
-    const launched = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, signal, cancelled }));
+    const launched = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, signal, cancelled, binding }));
     // Grouped, the last child of this spawn to finish delivers every report; otherwise each reports on its own.
     const batch = groupReports && !connected ? { ids: launched.map(c => c.info.id), reports: new Map<string, string>() } : undefined;
     // Siblings on one model, directory, memory and context choice send the same system prompt, tools and view. Anthropic can't read a cache entry
@@ -337,7 +348,7 @@ export class Children {
     const live = id ? this.running.get(id) : undefined;
     return live ? live.session.resourceLoader.getSkills().skills : this.options.skills?.() ?? [];
   }
-  private async launchBatch({ tasks, cwd, depth, parentId, connected, signal, cancelled }: { tasks: (Omit<Task, 'model' | 'thinking' | 'memory' | 'context'> & { model: Model<Api>; thinking: ModelChoice['thinking']; pack?: Pack } & EffectiveMemory & EffectiveContext)[]; cwd: string; depth: number;
+  private async launchBatch({ tasks, cwd, depth, parentId, connected, signal, cancelled, binding }: { binding?: BoardBinding; tasks: (Omit<Task, 'model' | 'thinking' | 'memory' | 'context'> & { model: Model<Api>; thinking: ModelChoice['thinking']; pack?: Pack } & EffectiveMemory & EffectiveContext)[]; cwd: string; depth: number;
     parentId?: string; connected: boolean; signal?: AbortSignal; cancelled: () => boolean }) {
     const launched: LiveRun[] = [];
     let reserved = tasks.length;
@@ -347,12 +358,12 @@ export class Children {
         signal?.throwIfAborted();
         if (cancelled()) throw new Error('Parent or profile is stopping.');
         const id = randomUUID().slice(0, 8), directory = taskDirectory(cwd, task.cwd);
-        const session = await this.open({ id, directory, depth, parentId, connected, model: task.model, thinking: task.thinking, memory: task.memory, context: task.context,
+        const session = await this.open({ id, directory, depth, parentId, connected, model: task.model, thinking: task.thinking, memory: task.memory, context: task.context, board: binding,
           sessionManager: SessionManager.create(directory, join(this.profileDirectory, 'runs')) });
         // One short line without brackets, so the `[id · title]` head of its reports stays parseable and small.
         const title = oneLine(task.title ?? '').replace(/[[\]]/g, '').trim().slice(0, 128).trimEnd();
         const info: RunInfo = { id, task: task.task, ...(title ? { title } : {}), cwd: directory, model: `${task.model.provider}/${task.model.id}`, thinking: session.thinkingLevel,
-          parentSession: this.options.parentSession ?? '', parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}), memory: task.memory, memoryFrom: task.memoryFrom, context: task.context, contextFrom: task.contextFrom, ...(task.pack ? { pack: task.pack } : {}) };
+          parentSession: this.options.parentSession ?? '', parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}), memory: task.memory, memoryFrom: task.memoryFrom, context: task.context, contextFrom: task.contextFrom, ...(task.pack ? { pack: task.pack } : {}), ...(binding ? { board: binding } : {}) };
         const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
         launched.push(live); this.save(info); this.running.set(id, live);
         this.launching--; reserved--;
@@ -375,7 +386,7 @@ export class Children {
   }
   /** Builds a child session with the same prompt, tools and extensions whether it is new or resumed. */
   private async open(o: { id: string; directory: string; depth: number; parentId?: string; connected: boolean; model: Model<Api>;
-    thinking?: ModelChoice['thinking']; memory?: Task['memory']; context?: Task['context']; sessionManager: SessionManager }) {
+    thinking?: ModelChoice['thinking']; memory?: Task['memory']; context?: Task['context']; sessionManager: SessionManager; board?: BoardBinding }) {
     const { id, directory, depth, parentId, connected } = o, viewless = o.memory === 'none';
     const { subagentLevels, maxAgents, memorySearch } = this.settings, delegates = depth < subagentLevels;
     // The user's settings list their installed packages; a copy in memory keeps the child from writing them back.
@@ -422,8 +433,9 @@ export class Children {
     await loader.reload();
     const { session } = await (this.options.createSession ?? createAgentSession)({ cwd: directory, resourceLoader: loader, settingsManager,
       model: o.model, thinkingLevel: o.thinking, sessionManager: o.sessionManager,
-      customTools: [...viewless ? [] : [...memoryTools(() => this.memory, run => this.transcript(run, id)), ...(memorySearch ? [searchTool(() => this.memory)] : [])], ...(delegates ? [...this.delegationTools(id, directory, subagentLevels, maxAgents), modelsTool(() => this)] : []), this.parentTool(id, parentId, connected),
-        backgroundTool(args => this.startBackground(args, directory, id))],
+      customTools: [...viewless ? [] : [...memoryTools(() => this.memory, run => this.transcript(run, id)), ...(memorySearch ? [searchTool(() => this.memory)] : [])], ...(delegates ? [...this.delegationTools(id, directory, subagentLevels, maxAgents), modelsTool(() => this)] : []), this.parentTool(id, parentId, connected, o.board),
+        backgroundTool(args => this.startBackground(args, directory, id)), ...(o.board && this.options.board ? this.options.board.tools(o.board, id, directory) : [])],
+      ...(o.board && this.options.board?.runtime ? { modelRuntime: this.options.board.runtime(o.board, id) } : {}),
       excludeTools: delegates ? [] : ['spawn', 'tell', 'models'],
     });
     // Callers track the session only after this returns: clean up here if its extensions fail to start.
@@ -449,7 +461,17 @@ export class Children {
     }];
   }
   /** Lets a child message its parent mid-run, the way tell lets the parent guide it. */
-  private parentTool(id: string, parentId: string | undefined, connected: boolean) {
+  private parentTool(id: string, parentId: string | undefined, connected: boolean, board?: BoardBinding) {
+    const swarm = this.options.board;
+    if (board && !parentId && swarm) return { name: 'tell_parent', label: 'Message the orchestrator',
+      description: 'Send the swarm orchestrator a question or important finding while you keep working. Its reply can arrive as guidance; continue useful work instead of polling. Your result goes to the board through your board tools.',
+      parameters: Type.Object({ message: Type.String() }), execute: async (_id: string, args: { message: string }) => {
+        const message = args.message.trim(), info = this.history.records.get(id);
+        if (!message) throw new Error('Message is empty.');
+        if (!info) throw new Error('This run has no record.');
+        await swarm.message(info, message);
+        return result('Message sent to the orchestrator.');
+      } };
     return { name: 'tell_parent', label: parentId ? 'Message parent agent' : 'Message main agent',
       description: `Send ${parentId ? 'your parent agent' : 'the main agent'} a question or important finding while you keep working. Its reply can arrive as guidance; continue useful work instead of polling. Your final answer is delivered automatically.`,
       parameters: Type.Object({ message: Type.String() }), execute: async (_id: string, args: { message: string }) => {
@@ -607,6 +629,8 @@ export class Children {
   }
   /** Sends a run's report to its parent; in a grouped spawn, only once every child of the spawn has one. */
   private async deliver(info: RunInfo, batch: LiveRun['batch'], text: string) {
+    // A board run's result is the board's: it never reaches the main agent.
+    if (info.board && !info.parentId && this.options.board) { await this.options.board.report(info, text); return; }
     let count: number | undefined;
     if (batch) {
       batch.reports.set(info.id, text);
@@ -739,7 +763,7 @@ export class Children {
     try {
       // No thinking level: the session restores the one it ran with. The memory choice comes from the record, not the profile setting,
       // which may have changed since: a resume keeps what the run already had.
-      const session = await this.open({ id, directory: run.cwd, depth: run.depth, parentId: run.parentId, connected: false, model, memory: run.memory, context: run.context, sessionManager: manager });
+      const session = await this.open({ id, directory: run.cwd, depth: run.depth, parentId: run.parentId, connected: false, model, memory: run.memory, context: run.context, sessionManager: manager, board: run.board });
       // stop() cannot see this child until it is registered, so a parent stopped meanwhile must cancel it here.
       const parent = run.parentId ? this.running.get(run.parentId) : undefined;
       if (this.closing || run.parentId && (!parent || !['running', 'waiting', 'paused'].includes(parent.info.state))) {

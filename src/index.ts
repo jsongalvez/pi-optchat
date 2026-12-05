@@ -42,6 +42,10 @@ import { createHandoffSummarizer } from './handoff.ts';
 import { mainTitle, TabTitle } from './title.ts';
 import { showModelPicker, showSettings } from './settings-page.ts';
 import { showMenu } from './menu.ts';
+import { Swarm } from './board/swarm.ts';
+import { boardDirectory } from './board/board.ts';
+import { leadTool } from './board/tools.ts';
+import { relayChoice } from './board/settings.ts';
 
 const binding = 'optchat.profile';
 /** The profile a session is bound to; the latest binding wins. */
@@ -62,7 +66,7 @@ async function printReply(text: string) {
     catch (error) { if (!record(error) || error.code !== 'EAGAIN') throw error; await new Promise(resolve => setTimeout(resolve, 10)); }
   }
 }
-interface Active { name: string; session: string; dir: string; config: ProfileConfig; memory: Memory; inbox: Inbox; children: Children; usage: UsageLedger; unlock: () => Promise<void> }
+interface Active { name: string; session: string; dir: string; config: ProfileConfig; memory: Memory; inbox: Inbox; children: Children; usage: UsageLedger; swarm: Swarm; unlock: () => Promise<void> }
 
 /** OptChat's own version, read from the package.json beside src/ (in the checkout and the npm package alike); none if unreadable. */
 export const version = ((): string | undefined => {
@@ -198,7 +202,7 @@ export default function optchat(pi: ExtensionAPI) {
     let note = '';
     try { note = importing ? ' · importing' : pendingImport(a.dir) ? ' · import paused: /optchat import' : ''; }
     catch { note = ' · import journal invalid'; }
-    ctx.ui.setStatus('optchat', `OptChat: ${a.name} · ${a.memory.root.length} messages · ${a.memory.pending} pending · ${a.children.ids.length} agents${note}`);
+    ctx.ui.setStatus('optchat', `OptChat: ${a.name} · ${a.memory.root.length} messages · ${a.memory.pending} pending · ${a.children.ids.length} agents${a.swarm.statusLine()}${note}`);
   };
   // `steered` describes this process's Pi queue, so it is not journaled.
   const saveReports = () => { if (active) atomicWrite(join(active.dir, 'pending-reports.json'), JSON.stringify(reports, (key, value: unknown) => key === 'steered' ? undefined : value)); };
@@ -244,7 +248,7 @@ export default function optchat(pi: ExtensionAPI) {
       old.children.deferHandoffs();
       await closeWindows?.(); closeWindows = undefined;
       await recovery;
-      await old.children.close(); flush(); if (!pendingImport(old.dir)) old.inbox.recover(old.memory);
+      await old.children.close(); await old.swarm.close(); flush(); if (!pendingImport(old.dir)) old.inbox.recover(old.memory);
       // No checkpoint here: a host may kill Pi a second after asking it to stop (#220). The next turn's checkpoint commits what this wrote.
       await old.memory.close(); await checkpoints;
     } finally {
@@ -308,8 +312,14 @@ export default function optchat(pi: ExtensionAPI) {
       const inbox = new Inbox(dir);
       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
       if (recovered) ctx.ui.notify(`Recovered ${recovered} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
+      // The swarm board (src/board): its runs report to it, never here; this chat gets only escalations and owner to-dos.
+      const swarm: Swarm = new Swarm({ profileDirectory: dir, children: () => children, lead: text => deliverReport(text, { once: true }),
+        userSaid: words => children.gate.userSaid(words), cwd: () => config.project && existsSync(config.project) ? config.project : ctx.cwd,
+        relayModel: () => relayChoice(boardDirectory(dir), ctx.modelRegistry), warn: text => ctx.ui.notify(`Swarm: ${text}`, 'warning'),
+        compress: createCompressor(ctx.modelRegistry, () => config.compactor, { onUsage: message => usage.compression(message, 'compactor', sessionId), accepted: () => config.summaryAcceptBytes }) });
       const children = new Children(memory, ctx.modelRegistry, () => config.subagent, loaded => profileRules(dir, config.project, loaded),
         deliverReport, text => ctx.ui.notify(text, 'error'), dir, { parentSession: sessionId, usage, builtins: () => loadedBuiltins(pi), settings: () => config, hold: holdReports, skills: () => skills,
+          board: { tools: (b, id, cwd) => swarm.hooks.tools(b, id, cwd), report: (info, text) => swarm.hooks.report(info, text), message: (info, text) => swarm.hooks.message(info, text) },
           summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, message => usage.compression(message, 'compactor', sessionId)) });
       const loggedReports = new Set(memory.root.map(e => e.receipt));
       // Reports a crash held back with their unfinished siblings are delivered now, as they are.
@@ -317,7 +327,7 @@ export default function optchat(pi: ExtensionAPI) {
         .filter(r => !loggedReports.has(reportReceipt(r.text)));
       atomicWrite(pending, JSON.stringify(reports));
       rememberProfile(name);
-      active = { name, session: sessionId, dir, config, memory, inbox, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
+      active = { name, session: sessionId, dir, config, memory, inbox, children, usage, swarm, unlock }; fault = undefined; idle = () => ctx.isIdle();
       await restoreMain(ctx, active);
       if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
@@ -336,13 +346,15 @@ export default function optchat(pi: ExtensionAPI) {
       }
       // Background commands an earlier Pi started report once the subagents that own them are back, so their reports reach them.
       void resumed.then(() => { if (active?.children === children) children.background.watch(); });
+      // A board left by an earlier Pi: deliver what it still owes once its runs are back.
+      if (existsSync(join(boardDirectory(dir), 'board.jsonl'))) void resumed.then(() => { if (active?.swarm === swarm) { swarm.open(); swarm.kick(); status(ctx); } });
       setImmediate(() => { if (active?.memory === memory && !pendingImport(dir)) for (const r of queuedReports) sendReport(r); });
     } catch (error) {
       await closeWindows?.(); closeWindows = undefined;
       untitle?.(); untitle = undefined; title.clear();
       if (active && active.memory === openingMemory) {
         unmountNavigation?.(); unmountNavigation = undefined;
-        await active.children.close(); active = undefined;
+        await active.children.close(); await active.swarm.close(); active = undefined;
       }
       await openingMemory?.close();
       await unlock(); throw error;
@@ -609,7 +621,7 @@ export default function optchat(pi: ExtensionAPI) {
       }
       // Built on every call, unlike the view, so it is never out of date; it goes last, after everything cached.
       // A Pathfinder run file whose shapes this lead confirmed: its pinned field-map procedure, built per call like the status line.
-      return { messages: withPack(buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, prompt, previous, atWork(a.children.working)),
+      return { messages: withPack(buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, prompt, previous, [a.swarm.todosText(), atWork(a.children.working)].filter(Boolean).join('\n\n') || undefined),
         a.config.pinnedSkills ? leadPack(ctx.sessionManager.getEntries(), a.children.gate) : undefined) };
     } catch (error) {
       // Pi catches extension errors. Explicitly abort so it cannot fall back to old context.
@@ -675,6 +687,7 @@ export default function optchat(pi: ExtensionAPI) {
     },
   });
   pi.registerTool(modelsTool(() => required().children));
+  pi.registerTool(leadTool(() => required().swarm));
   pi.registerTool({ ...backgroundTool(() => ''), async execute(_id, args, _signal, _update, ctx) { return result(required().children.startBackground(args, ctx.cwd)); } });
   pi.registerTool({ name: 'tell', label: 'Tell background agent', description: 'Send a message to a subagent. A running one gets it at its next tool boundary. A finished one you started is resumed with its earlier conversation, and its new report arrives automatically.',
     parameters: Type.Object({ id: Type.String(), message: Type.String() }),

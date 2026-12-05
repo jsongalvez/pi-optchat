@@ -47,7 +47,13 @@ export interface RunInfo {
   guidance: Guidance[];
   /** A Pathfinder field-map scout's procedure, pinned at dispatch (text and hash), so a resume gets the same copy (see pathfinder.ts). */
   pack?: { name: string; source: string; sha: string; text: string };
+  /** A run the swarm board started (src/board): its role, and for workers and reviewers the task attempt it serves and the delivery
+   * that started it. It reports to the board, never to the main agent. */
+  board?: BoardBinding;
 }
+export type BoardBinding = { role: 'worker' | 'reviewer' | 'orchestrator'; task?: string; attempt?: number; delivery?: string };
+const isBinding = (v: unknown) => record(v) && ['worker', 'reviewer', 'orchestrator'].includes(String(v.role)) && (v.task === undefined || typeof v.task === 'string')
+  && (v.attempt === undefined || Number.isSafeInteger(v.attempt)) && (v.delivery === undefined || typeof v.delivery === 'string');
 export type Guidance = { text: string; date: number; state: 'queued' | 'delivered' | 'undelivered'; from?: 'user' | 'manager'; sent?: string };
 function isRun(value: unknown): value is RunInfo {
   return record(value) && ['id', 'task', 'cwd', 'model', 'thinking', 'parentSession'].every(k => typeof value[k] === 'string')
@@ -63,6 +69,7 @@ function isRun(value: unknown): value is RunInfo {
     && (value.context === undefined || value.context === 'files' || value.context === 'none')
     && (value.contextFrom === undefined || contextSources.includes(value.contextFrom as ContextFrom))
     && (value.cutOff === undefined || typeof value.cutOff === 'boolean')
+    && (value.board === undefined || isBinding(value.board))
     && (value.window === undefined || record(value.window) && typeof value.window.pid === 'number' && (value.window.session === undefined || typeof value.window.session === 'string')
       && (value.window.after === undefined || typeof value.window.after === 'number'))
     && (value.handoff === undefined || record(value.handoff) && isFinishReason(value.handoff.reason)

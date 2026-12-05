@@ -1,0 +1,47 @@
+/** The swarm's own settings, in one file beside its board (swarm/settings.json), read on each use. Unset fields take the defaults
+ * below; a damaged file is refused, never read as defaults. */
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
+import { record } from '../core/cache.ts';
+
+export interface SwarmSettings {
+  /** The relay's model as provider/id, with its thinking level. Unset: the newest Anthropic Opus logged in, at medium. */
+  relay?: { model: string; thinking: string };
+  /** Normalized public API dollars the whole swarm may spend; a task's own cap_usd applies on top. Unset: no swarm cap. */
+  capUsd?: number;
+  /** Minutes without observed progress before an attempt is marked silent, and before a silent one is fenced. */
+  silentMinutes: number; fenceMinutes: number;
+  /** Free disk (GB) below which no new run starts, on the clone root and on /. */
+  minFreeGb: number;
+  /** Shared subscription quota: a command printing one JSON reading (see spend.ts), the percent at which new runs stop, and how
+   * old a reading may be (minutes) before it counts as unreadable. Unset command: quota is shown as not metered. */
+  quotaCommand?: string; quotaStopPercent: number; quotaMaxAgeMinutes: number;
+  /** Where writers' clones go (each its own git clone; never a worktree of a live checkout). */
+  cloneRoot: string;
+  /** How often the watchdog looks, in seconds. */
+  watchSeconds: number;
+}
+export const DEFAULTS: SwarmSettings = { silentMinutes: 20, fenceMinutes: 90, minFreeGb: 3, quotaStopPercent: 90, quotaMaxAgeMinutes: 30,
+  cloneRoot: '/mnt/data/swarm-clones', watchSeconds: 60 };
+
+export function readSettings(boardDir: string): SwarmSettings {
+  const file = join(boardDir, 'settings.json');
+  if (!existsSync(file)) return { ...DEFAULTS };
+  const saved: unknown = JSON.parse(readFileSync(file, 'utf8'));
+  if (!record(saved)) throw new Error(`${file} is not a JSON object.`);
+  for (const [k, v] of Object.entries(saved)) {
+    const expected = k === 'relay' ? 'object' : k === 'capUsd' ? 'number' : k === 'quotaCommand' ? 'string' : k in DEFAULTS ? typeof (DEFAULTS as unknown as Record<string, unknown>)[k] : undefined;
+    if (!expected) throw new Error(`${file}: unknown setting ${k}.`);
+    if (typeof v !== expected || v === null) throw new Error(`${file}: ${k} must be a ${expected}.`);
+  }
+  return { ...DEFAULTS, ...saved } as SwarmSettings;
+}
+
+/** The relay's model choice: the setting, else the newest Opus with auth, at medium; else the profile's subagent default. */
+export function relayChoice(boardDir: string, registry: Pick<ModelRegistry, 'getAvailable'>): { model?: string; thinking?: 'medium' | any } {
+  const set = readSettings(boardDir).relay;
+  if (set) return { model: set.model, thinking: set.thinking };
+  const opus = registry.getAvailable().filter(m => m.provider === 'anthropic' && /opus/.test(m.id)).map(m => m.id).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0];
+  return opus ? { model: `anthropic/${opus}`, thinking: 'medium' } : {};
+}
