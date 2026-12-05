@@ -45,7 +45,8 @@ import { showMenu } from './menu.ts';
 import { Swarm } from './board/swarm.ts';
 import { boardDirectory } from './board/board.ts';
 import { leadTool } from './board/tools.ts';
-import { relayChoice } from './board/settings.ts';
+import { readSettings, relayChoice } from './board/settings.ts';
+import { Workspaces } from './board/workspace.ts';
 
 const binding = 'optchat.profile';
 /** The profile a session is bound to; the latest binding wins. */
@@ -76,6 +77,12 @@ export const version = ((): string | undefined => {
   } catch { return undefined; }
 })();
 const brand = version ? `OptChat v${version}` : 'OptChat';
+/** Writers' clones and landing, with the swarm settings read at each use. */
+const lazyWorkspace = (board: () => import('./board/board.ts').Board, settings: () => import('./board/settings.ts').SwarmSettings) => {
+  const make = () => { const s = settings(); return new Workspaces(board, { root: s.cloneRoot, minFreeGb: s.minFreeGb, commands: repo => s.repos?.[repo] ?? {} }); };
+  let landing: Workspaces | undefined; // One instance lands, so landings stay one at a time.
+  return { prepare: (task: Parameters<Workspaces['prepare']>[0], n: number) => make().prepare(task, n), integrate: (task: Parameters<Workspaces['integrate']>[0]) => (landing ??= make()).integrate(task) };
+};
 
 export default function optchat(pi: ExtensionAPI) {
   let active: Active | undefined;
@@ -316,7 +323,8 @@ export default function optchat(pi: ExtensionAPI) {
       const swarm: Swarm = new Swarm({ profileDirectory: dir, children: () => children, lead: text => deliverReport(text, { once: true }),
         userSaid: words => children.gate.userSaid(words), cwd: () => config.project && existsSync(config.project) ? config.project : ctx.cwd,
         relayModel: () => relayChoice(boardDirectory(dir), ctx.modelRegistry), warn: text => ctx.ui.notify(`Swarm: ${text}`, 'warning'),
-        compress: createCompressor(ctx.modelRegistry, () => config.compactor, { onUsage: message => usage.compression(message, 'compactor', sessionId), accepted: () => config.summaryAcceptBytes }) });
+        compress: createCompressor(ctx.modelRegistry, () => config.compactor, { onUsage: message => usage.compression(message, 'compactor', sessionId), accepted: () => config.summaryAcceptBytes }),
+        workspace: lazyWorkspace(() => swarm.open(), () => readSettings(boardDirectory(dir))) });
       const children = new Children(memory, ctx.modelRegistry, () => config.subagent, loaded => profileRules(dir, config.project, loaded),
         deliverReport, text => ctx.ui.notify(text, 'error'), dir, { parentSession: sessionId, usage, builtins: () => loadedBuiltins(pi), settings: () => config, hold: holdReports, skills: () => skills,
           board: { tools: (b, id, cwd) => swarm.hooks.tools(b, id, cwd), report: (info, text) => swarm.hooks.report(info, text), message: (info, text) => swarm.hooks.message(info, text) },

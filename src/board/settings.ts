@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
 import { record } from '../core/cache.ts';
+import type { RepoCommands } from './workspace.ts';
 
 export interface SwarmSettings {
   /** The relay's model as provider/id, with its thinking level. Unset: the newest Anthropic Opus logged in, at medium. */
@@ -21,6 +22,10 @@ export interface SwarmSettings {
   cloneRoot: string;
   /** How often the watchdog looks, in seconds. */
   watchSeconds: number;
+  /** Dollars each running attempt reserves against capUsd, so parallel starts cannot all fit under it at once. */
+  reserveUsd?: number;
+  /** Per repository path: commands for a fresh clone (bootstrap), after a merge (derive) and before a push (test). */
+  repos?: Record<string, RepoCommands>;
 }
 export const DEFAULTS: SwarmSettings = { silentMinutes: 20, fenceMinutes: 90, minFreeGb: 3, quotaStopPercent: 90, quotaMaxAgeMinutes: 30,
   cloneRoot: '/mnt/data/swarm-clones', watchSeconds: 60 };
@@ -31,7 +36,7 @@ export function readSettings(boardDir: string): SwarmSettings {
   const saved: unknown = JSON.parse(readFileSync(file, 'utf8'));
   if (!record(saved)) throw new Error(`${file} is not a JSON object.`);
   for (const [k, v] of Object.entries(saved)) {
-    const expected = k === 'relay' ? 'object' : k === 'capUsd' ? 'number' : k === 'quotaCommand' ? 'string' : k in DEFAULTS ? typeof (DEFAULTS as unknown as Record<string, unknown>)[k] : undefined;
+    const expected = k === 'relay' || k === 'repos' ? 'object' : k === 'capUsd' || k === 'reserveUsd' ? 'number' : k === 'quotaCommand' ? 'string' : k in DEFAULTS ? typeof (DEFAULTS as unknown as Record<string, unknown>)[k] : undefined;
     if (!expected) throw new Error(`${file}: unknown setting ${k}.`);
     if (typeof v !== expected || v === null) throw new Error(`${file}: ${k} must be a ${expected}.`);
   }

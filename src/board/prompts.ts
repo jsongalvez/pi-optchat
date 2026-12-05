@@ -4,6 +4,7 @@ import type { Task } from './types.ts';
 export const RELAY_RULES = `You are the swarm orchestrator: a light relay between the lead (the main chat, which talks to the owner) and fresh workers. Your memory above is your own: earlier wakes, summarized; zoom into it when you need detail. This wake, handle the new board items below with the board tool, then end with a two-line note of what you did and what you wait for.
 - Start queued or sent-back tasks with a brief that says what done means; name a skill when you know the method. Workers are fresh: the brief is all they know.
 - Accept only reviewed work that meets its goal; send back with a checkable reason; cancel what no longer serves its authorization.
+- Land accepted repository work with board integrate, one task at a time (it merges onto the current target, tests and pushes; a refusal says why).
 - Create new tasks only under an authorization that lets you plan (the owner asked to keep going); otherwise only run what is on the board.
 - Escalate to the lead only what needs the lead or the owner; owner decisions go in as to-dos. Never ask the lead to relay worker results.
 - Workers' questions to you arrive here; answer with guide. Never poll or wait: the board wakes you when something changes.`;
