@@ -5,10 +5,17 @@
 import { BLOCK_REASONS, OPERATIONS, type Actor, type Attempt, type BlockReason, type BoardState, type Delivery, type DeliveryKind, type Evidence,
   type Operation, type Recipient, type RepoSpec, type RunSpec, type Task } from './types.ts';
 
-export type TaskSpec = Pick<Task, 'id' | 'title' | 'goal'> & Partial<Pick<Task, 'reviewer' | 'worker' | 'deps' | 'owned' | 'derived' | 'skill' | 'capUsd'>> & { auth: string; repo?: RepoSpec };
+/** `words`: the owner's exact words, kept on the task as provenance (no numbered record). `auth` only appears in old journals. */
+export type TaskSpec = Pick<Task, 'id' | 'title' | 'goal'> & Partial<Pick<Task, 'reviewer' | 'worker' | 'deps' | 'owned' | 'derived' | 'skill' | 'capUsd' | 'words' | 'auth'>> & { repo?: RepoSpec };
 export type Command =
+  // Replay-only: old journals hold numbered authorizations. A live board refuses them; `close_legacy` closes what is left, once.
   | { type: 'authorize'; id: string; words: string; scope: string; operations: Operation[]; policy: string }
   | { type: 'auth'; id: string; to: 'active' | 'held' | 'cancelled' | 'superseded'; by?: string }
+  | { type: 'close_legacy' }
+  | { type: 'hold'; words: string }
+  | { type: 'go'; words: string }
+  | { type: 'pause'; task: string; attempt: number; service: string; note: string }
+  | { type: 'resume'; task: string; attempt: number }
   | { type: 'create'; task: TaskSpec }
   | { type: 'claim'; task: string; base?: string; clone?: string }
   | { type: 'bind'; task: string; attempt: number; run: string }
@@ -40,7 +47,7 @@ export interface BoardEvent { seq: number; at: string; actor: Actor; cmd: Comman
 export type Plan = { refused: string } | { deliveries: Delivery[]; commit: (deliveries: Delivery[]) => void };
 
 const TERMINAL = new Set(['accepted', 'cancelled']);
-const LIVE_ATTEMPT = new Set(['running', 'silent']);
+const LIVE_ATTEMPT = new Set(['running', 'silent', 'paused']);
 export const isTerminal = (task: Task) => TERMINAL.has(task.state);
 export const workerActor = (task: string, n: number): Actor => `worker:${task}#${n}`;
 export const reviewerActor = (task: string, n: number): Actor => `reviewer:${task}#${n}`;
@@ -62,7 +69,7 @@ export function evidenceRefusal(e: Evidence | undefined): string | undefined {
 }
 
 /** Plans one command. Any refusal leaves the state as it was. */
-export function plan(state: BoardState, actor: Actor, cmd: Command, at: string, seq: number): Plan {
+export function plan(state: BoardState, actor: Actor, cmd: Command, at: string, seq: number, replay = false): Plan {
   const no = (refused: string): Plan => ({ refused });
   const out: Delivery[] = [];
   const send = (to: Recipient, kind: DeliveryKind, body: string, task?: string) =>
@@ -76,49 +83,44 @@ export function plan(state: BoardState, actor: Actor, cmd: Command, at: string, 
     state.seq = seq;
   } });
   const getTask = (id: string) => state.tasks.get(id);
-  const activeAuth = (task: Task) => state.auths.get(task.auth)?.state === 'active';
+  const heldNote = () => state.hold ? `The owner's hold is on (${state.hold.words.slice(0, 120)}); nothing new starts until the lead records his go.` : undefined;
   /** Ends whatever attempt is live, so nothing it submits later is taken. */
   const fenceLive = (task: Task) => { const a = current(task); if (a && LIVE_ATTEMPT.has(a.state)) a.state = 'fenced'; };
-  const allDone = (auth: string, but: string, to: string) => [...state.tasks.values()].every(t => t.auth !== auth || (t.id === but ? TERMINAL.has(to) : isTerminal(t)));
-  const doneNote = (auth: string, but: string, to: string) => {
-    const tasks = [...state.tasks.values()].filter(t => t.auth === auth), accepted = tasks.filter(t => t.id === but ? to === 'accepted' : t.state === 'accepted').length;
-    send('lead', 'done', `Authorization ${auth} has no open work: ${accepted} accepted, ${tasks.length - accepted} cancelled.`);
-  };
   switch (cmd.type) {
-    case 'authorize': {
-      if (actor !== 'lead') return no('Only the lead records an owner authorization.');
-      if (!ID.test(cmd.id) || state.auths.has(cmd.id)) return no(`Authorization ID ${cmd.id} is invalid or taken.`);
-      if (!text(cmd.words) || !text(cmd.scope) || !text(cmd.policy, 200)) return no('An authorization needs the owner\'s words, its scope and the policy version.');
-      if (!cmd.operations.length || cmd.operations.some(o => !OPERATIONS.includes(o))) return no(`Operations must be some of ${OPERATIONS.join(', ')}.`);
-      return ok(() => { state.auths.set(cmd.id, { id: cmd.id, words: cmd.words, scope: cmd.scope, operations: [...new Set(cmd.operations)], policy: cmd.policy, at, state: 'active' }); });
-    }
-    case 'auth': {
-      const auth = state.auths.get(cmd.id);
-      if (actor !== 'lead') return no('Only the lead changes an authorization.');
-      if (!auth) return no(`No authorization ${cmd.id}.`);
-      if (auth.state === 'cancelled' || auth.state === 'superseded') return no(`Authorization ${cmd.id} is ${auth.state}; that is final.`);
-      if (auth.state === cmd.to) return no(`Authorization ${cmd.id} is already ${cmd.to}.`);
-      if (cmd.to === 'superseded' && (!cmd.by || cmd.by === cmd.id || state.auths.get(cmd.by)?.state !== 'active')) return no('Superseding needs another active authorization.');
+    case 'authorize': case 'auth': {
+      if (!replay) return no('Numbered authorizations are gone: a task carries the owner\'s words, and a hold is recorded with hold.');
       return ok(() => {
+        if (cmd.type === 'authorize') { state.auths.set(cmd.id, { id: cmd.id, words: cmd.words, scope: cmd.scope, operations: [...new Set(cmd.operations)], policy: cmd.policy, at, state: 'active' }); return; }
+        const auth = state.auths.get(cmd.id); if (!auth) return;
         auth.state = cmd.to; if (cmd.to === 'superseded') auth.supersededBy = cmd.by;
         if (cmd.to === 'cancelled' || cmd.to === 'superseded') for (const t of state.tasks.values()) if (t.auth === cmd.id && !isTerminal(t)) { fenceLive(t); t.state = 'cancelled'; }
       });
     }
+    case 'close_legacy': {
+      if (actor !== 'system') return no('Only OptChat code closes old authorization records.');
+      if (![...state.auths.values()].some(x => x.state === 'active' || x.state === 'held')) return no('No old authorization is open.');
+      return ok(() => { for (const x of state.auths.values()) if (x.state === 'active' || x.state === 'held') x.state = 'closed'; });
+    }
+    case 'hold': case 'go': {
+      if (actor !== 'lead') return no('Only the lead records the owner\'s hold or go.');
+      if (!text(cmd.words)) return no('A hold or go carries the owner\'s exact words.');
+      if (cmd.type === 'hold' ? state.hold : !state.hold) return no(cmd.type === 'hold' ? 'The owner\'s hold is already on.' : 'No hold is on.');
+      return ok(() => { if (cmd.type === 'hold') state.hold = { words: cmd.words, at }; else delete state.hold; });
+    }
     case 'create': {
       const spec = cmd.task;
-      const auth = state.auths.get(spec.auth);
-      if (actor !== 'lead' && actor !== 'orchestrator') return no('Only the lead or the orchestrator creates tasks; workers cannot assign work.');
-      if (!auth || auth.state !== 'active') return no('A task needs an active authorization.');
-      if (actor === 'orchestrator' && !auth.operations.includes('plan')) return no(`Authorization ${auth.id} does not let the orchestrator plan new work; the owner has to ask for that.`);
+      if (actor !== 'lead' && !(replay && actor === 'orchestrator')) return no('Only the lead creates tasks; workers and the orchestrator cannot assign work.');
+      if (spec.auth && !replay) return no('Numbered authorizations are gone: give the owner\'s exact words as provenance.');
+      if (!spec.auth && !text(spec.words)) return no('A task needs the owner\'s exact words as its provenance.');
+      if (!replay && heldNote()) return no(heldNote()!);
       if (!ID.test(spec.id) || state.tasks.has(spec.id)) return no(`Task ID ${spec.id} is invalid or taken.`);
       if (!text(spec.title, 200) || !text(spec.goal)) return no('A task needs a title and a goal.');
-      if (spec.repo && !auth.operations.includes('build')) return no(`Authorization ${auth.id} does not cover writing to a repository.`);
       const deps = spec.deps ?? [];
       if (deps.some(d => !state.tasks.has(d))) return no('Every dependency must be an existing task.');
       if (spec.capUsd !== undefined && !(spec.capUsd >= 0)) return no('A spend cap must be a non-negative number.');
       if (deps.every(d => state.tasks.get(d)?.state === 'accepted')) send('orchestrator', 'ready', `${spec.id} is ready to start: ${spec.title}`, spec.id);
       return ok(() => {
-        state.tasks.set(spec.id, { id: spec.id, auth: auth.id, title: spec.title, goal: spec.goal, createdBy: actor, reviewer: { ...spec.reviewer },
+        state.tasks.set(spec.id, { id: spec.id, ...spec.auth ? { auth: spec.auth } : {}, ...spec.words ? { words: spec.words } : {}, title: spec.title, goal: spec.goal, createdBy: actor, reviewer: { ...spec.reviewer },
           worker: { ...spec.worker } as RunSpec, deps: [...deps], owned: [...spec.owned ?? []], derived: [...spec.derived ?? []],
           ...spec.skill ? { skill: spec.skill } : {}, ...spec.repo ? { repo: { ...spec.repo } } : {}, ...spec.capUsd !== undefined ? { capUsd: spec.capUsd } : {},
           state: 'queued', attempts: [] });
@@ -129,12 +131,23 @@ export function plan(state: BoardState, actor: Actor, cmd: Command, at: string, 
       if (actor !== 'orchestrator' && actor !== 'lead' && actor !== 'system') return no('Workers cannot start work.');
       if (!task) return no(`No task ${cmd.task}.`);
       if (task.state !== 'queued' && task.state !== 'sent_back') return no(`Task ${task.id} is ${task.state}; only queued or sent-back work can be claimed.`);
-      if (!activeAuth(task)) return no(`Task ${task.id}'s authorization is not active.`);
+      if (heldNote()) return no(heldNote()!);
       if (!ready(state, task)) return no(`Task ${task.id} waits for ${task.deps.filter(d => state.tasks.get(d)?.state !== 'accepted').join(', ')} to be accepted.`);
       return ok(() => {
         task.attempts.push({ n: task.attempts.length + 1, state: 'running', started: at, progress: at, ...cmd.base ? { base: cmd.base } : {}, ...cmd.clone ? { clone: cmd.clone } : {} });
         task.state = 'claimed'; delete task.evidence; delete task.review;
       });
+    }
+    case 'pause': case 'resume': {
+      const task = getTask(cmd.task), attempt = task?.attempts[cmd.attempt - 1];
+      if (actor !== 'system') return no('Only OptChat code pauses or resumes an attempt.');
+      if (!task || !attempt || attempt !== current(task)) return no(`No current attempt ${cmd.task}#${cmd.attempt}.`);
+      if (cmd.type === 'pause') {
+        if (attempt.state !== 'running' && attempt.state !== 'silent') return no(`Attempt ${cmd.task}#${cmd.attempt} is ${attempt.state}; only a live one pauses.`);
+        return ok(() => { attempt.state = 'paused'; attempt.pause = { service: cmd.service, note: cmd.note, since: at }; });
+      }
+      if (attempt.state !== 'paused') return no(`Attempt ${cmd.task}#${cmd.attempt} is ${attempt.state}, not paused.`);
+      return ok(() => { attempt.state = 'running'; attempt.progress = at; delete attempt.pause; });
     }
     case 'bind': case 'progress': case 'silent': case 'attempt_end': case 'fence': {
       const task = getTask(cmd.task), attempt = task?.attempts[cmd.attempt - 1];
@@ -183,10 +196,8 @@ export function plan(state: BoardState, actor: Actor, cmd: Command, at: string, 
       if (!task) return no(`No task ${cmd.task}.`);
       if (task.state !== 'reviewed' || task.review?.verdict !== 'pass') return no(`Task ${task.id} is ${task.state}; only reviewed work is accepted or sent back.`);
       if (cmd.type === 'send_back') return text(cmd.reason) ? ok(() => { task.state = 'sent_back'; }) : no('Sending back needs a reason.');
-      if (!activeAuth(task)) return no(`Task ${task.id}'s authorization is not active.`);
       for (const t of state.tasks.values()) if (t.deps.includes(task.id) && t.state === 'queued' && t.deps.every(d => d === task.id || state.tasks.get(d)?.state === 'accepted'))
         send('orchestrator', 'ready', `${t.id} is ready: its dependencies are accepted.`, t.id);
-      if (allDone(task.auth, task.id, 'accepted')) doneNote(task.auth, task.id, 'accepted');
       return ok(() => { task.state = 'accepted'; });
     }
     case 'block': {
@@ -213,7 +224,6 @@ export function plan(state: BoardState, actor: Actor, cmd: Command, at: string, 
       if (!task) return no(`No task ${cmd.task}.`);
       if (isTerminal(task)) return no(`Task ${task.id} is already ${task.state}.`);
       if (!text(cmd.reason)) return no('Cancelling needs a reason.');
-      if (allDone(task.auth, task.id, 'cancelled')) doneNote(task.auth, task.id, 'cancelled');
       return ok(() => { fenceLive(task); task.state = 'cancelled'; });
     }
     case 'ask': {

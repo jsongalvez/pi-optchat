@@ -3,9 +3,9 @@
 // Pathfinder scout does not start before its own approval; a later stop reaches work not yet sent; the board gets no task the owner
 // did not give. Ordinary free work with no hold passes untouched.
 import { test } from 'node:test';
+import { scratch } from './scratch.ts';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
@@ -16,14 +16,14 @@ import { Swarm } from '../src/board/swarm.ts';
 import { leadTool } from '../src/board/tools.ts';
 import { leadToolCall } from '../src/pathfinder.ts';
 
-process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), 'optchat-agent-hold-'));
+process.env.PI_CODING_AGENT_DIR = scratch('optchat-agent-hold-');
 const model = { id: 'child', name: 'child', reasoning: false, input: ['text' as const], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 };
-type Step = { owner?: string; spawn?: { task: string; phase?: 'analysis' | 'formulate' | 'research' | 'scout' | 'build' }; board?: 'authorize' | 'task' | 'start';
+type Step = { owner?: string; spawn?: { task: string; phase?: 'analysis' | 'formulate' | 'research' | 'scout' | 'build' }; board?: 'task' | 'start' | 'hold' | 'go';
   leadWrite?: string; expect?: 'start' | 'refused' | 'ok'; approval?: string; why?: string; words?: string; id?: string; task?: string; auth?: string; goal?: string; brief?: string };
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/owner-holds-p2.json', import.meta.url), 'utf8')) as { steps: Step[]; contrast: Step[] };
 
 async function setup() {
-  const dir = mkdtempSync(join(tmpdir(), 'owner-hold-'));
+  const dir = scratch('owner-hold-');
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   runtime.registerProvider('optchat-test', { baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions', models: [model],
     streamSimple: m => {
@@ -38,7 +38,7 @@ async function setup() {
     join(dir, 'profile'), { settings: () => ({ subagentLevels: 1, maxAgents: 16 }), createSession: options => createAgentSession({ ...options, modelRuntime: runtime }),
       board: { tools: (b, id, cwd) => swarm.hooks.tools(b, id, cwd), report: (i, t) => swarm.hooks.report(i, t), message: (i, t) => swarm.hooks.message(i, t) } });
   swarm = new Swarm({ profileDirectory: join(dir, 'profile'), children: () => children, lead: async () => {}, userSaid: w => children.gate.userSaid(w),
-    owner: () => children.gate.owner?.() ?? [], compress: async input => input.source.slice(0, 100), cwd: () => dir, relayModel: () => ({}), warn: () => {} });
+    compress: async input => input.source.slice(0, 100), cwd: () => dir, relayModel: () => ({}), warn: () => {} });
   const tool = leadTool(() => swarm) as unknown as { execute: (id: string, a: unknown) => Promise<{ content: { text: string }[] }> };
   return { dir, memory, children, swarm, lead: async (a: Record<string, unknown>) => (await tool.execute('x', a)).content[0].text };
 }
@@ -64,8 +64,8 @@ async function replay(steps: Step[]) {
       continue;
     }
     const act = step.board === 'start' ? s.swarm.startWorker(step.task!, step.brief!, {})
-      : s.lead(step.board === 'authorize' ? { action: 'authorize', auth: step.id, words: step.words, scope: 'test', operations: 'build' }
-        : { action: 'task', task: step.task, auth: step.auth, goal: step.goal, title: step.task });
+      : s.lead(step.board === 'hold' || step.board === 'go' ? { action: step.board, words: step.words }
+        : { action: 'task', task: step.task, words: step.words ?? step.owner, goal: step.goal, title: step.task });
     // The lead's tool answers a refusal as its text; the orchestrator's start throws it.
     const said = await act.catch((e: Error) => `Refused: ${e.message}`);
     if (step.expect === 'refused') assert.match(said, /^Refused:.*\b(hold|held)\b/, label); else assert.doesNotMatch(said, /^Refused/, label);

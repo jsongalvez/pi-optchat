@@ -48,11 +48,13 @@ export class Board {
       let event: BoardEvent;
       try { event = JSON.parse(line); } catch { throw new Error(`Swarm board ${where} is damaged; refusing to open it.`); }
       if (event.seq !== this.state.seq + 1) throw new Error(`Swarm board ${where} is out of order; refusing to open it.`);
-      const result = plan(this.state, event.actor, event.cmd, event.at, event.seq);
+      const result = plan(this.state, event.actor, event.cmd, event.at, event.seq, true);
       if ('refused' in result) throw new Error(`Swarm board ${where} replays as refused (${result.refused}); refusing to open it.`);
       result.commit(event.deliveries);
     }
     this.size = end;
+    // Old numbered authorizations are closed once, by a new journal line; nothing already written is changed or dropped.
+    if (!options.readOnly && [...this.state.auths.values()].some(a => a.state === 'active' || a.state === 'held')) this.do('system', { type: 'close_legacy' });
   }
   /** Gives a command as actor. Refused commands throw BoardRefusal and change nothing; accepted ones are on disk when this returns. */
   do(actor: Actor, cmd: Command): BoardEvent {

@@ -7,7 +7,6 @@ import { BoardRefusal } from './board.ts';
 import { resolveDestination } from './destination.ts';
 import { buildEvidence, type Claim } from './evidence.ts';
 import { current, reviewerActor, workerActor } from './reduce.ts';
-import { OPERATIONS, type Operation } from './types.ts';
 import type { Swarm } from './swarm.ts';
 
 const StringEnum = <T extends readonly string[]>(values: T, description: string) => Type.Unsafe<T[number]>({ type: 'string', enum: [...values], description });
@@ -28,65 +27,49 @@ const TASK_FIELDS = {
   owned: opt(Type.String({ description: 'Comma-separated paths the worker may change (dirs cover their contents; * and ** globs).' })),
   derived: opt(Type.String({ description: 'Comma-separated paths regenerated at integration, not owned writes.' })),
   repo: opt(Type.String({ description: 'Git repository a writer works in, cloned per attempt; with branch.' })), branch: opt(Type.String()),
-  remote: opt(Type.String({ description: 'Remote that accepted work is pushed to when it lands (needs push in the authorization).' })),
+  remote: opt(Type.String({ description: 'Remote that accepted work is pushed to when it lands.' })),
   skill: opt(Type.String({ description: 'Skill the worker opens for the method, when you know it.' })),
   worker_model: opt(Type.String({ description: 'provider/id from models(); unset: profile default.' })), worker_thinking: opt(Type.String()),
   reviewer_model: opt(Type.String()), reviewer_thinking: opt(Type.String()),
   cap_usd: opt(Type.Number({ description: 'Spend cap for this task in normalized public API dollars.' })),
 };
-/** A push-bound task (its authorization allows push) gets its destination filled from the repository's tracked upstream, or is refused
- * before anything is recorded; other repository tasks keep the old branch default. */
-const repoSpec = (swarm: Swarm, a: Record<string, any>, auth: string) => {
-  if (!a.repo) return {};
-  const pushes = swarm.open().state.auths.get(auth)?.operations.includes('push');
-  if (pushes) return { repo: resolveDestination({ path: a.repo, branch: a.branch, remote: a.remote }) };
-  return { repo: { path: a.repo, branch: a.branch || 'main', ...a.remote ? { remote: a.remote } : {} } };
-};
-const taskSpec = (swarm: Swarm, a: Record<string, any>, auth: string) => ({ id: a.task, auth, title: a.title, goal: a.goal, deps: list(a.deps), owned: list(a.owned), derived: list(a.derived),
-  ...repoSpec(swarm, a, auth), ...a.skill ? { skill: a.skill } : {},
+/** A repository task's destination (repo + branch + remote) is filled from the repository's tracked upstream, or the task is refused
+ * before anything is recorded. */
+const repoSpec = (a: Record<string, any>) => a.repo ? { repo: resolveDestination({ path: a.repo, branch: a.branch, remote: a.remote }) } : {};
+const taskSpec = (_swarm: Swarm, a: Record<string, any>) => ({ id: a.task, words: a.words, title: a.title, goal: a.goal, deps: list(a.deps), owned: list(a.owned), derived: list(a.derived),
+  ...repoSpec(a), ...a.skill ? { skill: a.skill } : {},
   worker: { ...a.worker_model ? { model: a.worker_model } : {}, ...a.worker_thinking ? { thinking: a.worker_thinking } : {} },
   reviewer: { ...a.reviewer_model ? { model: a.reviewer_model } : {}, ...a.reviewer_thinking ? { thinking: a.reviewer_thinking } : {} },
   ...a.cap_usd !== undefined ? { capUsd: a.cap_usd } : {} });
 
-const LEAD_ACTIONS = ['status', 'authorize', 'task', 'accept', 'send_back', 'cancel', 'hold', 'resume', 'cancel_auth', 'supersede', 'resolve', 'escalations'] as const;
-/** The main agent's tool: records the owner's approval, puts work on the board, and settles what only the lead may. */
+const LEAD_ACTIONS = ['status', 'task', 'accept', 'send_back', 'cancel', 'hold', 'go', 'resolve', 'escalations'] as const;
+/** The main agent's tool: puts work on the board with the owner's own words as its provenance, and settles what only the lead may. */
 export const leadTool = (get: () => Swarm) => tool({ name: 'swarm', label: 'Swarm board',
-  description: `The swarm board: work the owner approved, run by the orchestrator and fresh workers, who report to the board, not to you. status shows owner to-dos first. authorize records the owner's approval: words must be his own message quoted exactly (checked against memory), with scope and operations (${OPERATIONS.join(', ')}; plan lets the orchestrator plan and start new work itself, only when the owner asked it to keep going). task adds work under an authorization (auth). accept/send_back/cancel settle a task; hold/resume/cancel_auth/supersede change an authorization; resolve closes an owner to-do with what he said.`,
-  parameters: Type.Object({ action: StringEnum(LEAD_ACTIONS, 'What to do'), auth: opt(Type.String()), words: opt(Type.String()), scope: opt(Type.String()),
-    operations: opt(Type.String({ description: 'Comma-separated: ' + OPERATIONS.join(', ') })), by: opt(Type.String({ description: 'supersede: the new authorization' })),
+  description: `The swarm board: work the owner asked for, run by the orchestrator and fresh workers, who report to the board, not to you. status shows owner to-dos first. task adds work; words must be the owner's own message quoted exactly (checked against memory) and stays on the task as provenance; there are no numbered approvals. accept/send_back/cancel settle a task. hold: ONLY when the owner explicitly told you to stop or hold the swarm (words quoted exactly); nothing new starts until go (his explicit go, quoted). resolve closes an owner to-do with what he said.`,
+  parameters: Type.Object({ action: StringEnum(LEAD_ACTIONS, 'What to do'), words: opt(Type.String({ description: "The owner's exact words (task, hold, go)." })),
     reason: opt(Type.String()), todo: opt(Type.String()), ...TASK_FIELDS, full: opt(Type.Boolean()) }),
   execute: (a: Record<string, any>) => {
     const swarm = get(), board = swarm.open();
+    const said = () => { if (!a.words || !swarm.userSaid(a.words)) throw new BoardRefusal('words must be the owner\'s own message, quoted exactly as he wrote it; nothing he said matches.'); };
     switch (a.action as typeof LEAD_ACTIONS[number]) {
       case 'status': return swarm.status({ full: a.full });
       case 'escalations': return swarm.status({ full: a.full });
-      case 'authorize': {
-        if (!a.words || !swarm.userSaid(a.words)) throw new BoardRefusal('words must be the owner\'s own message, quoted exactly as he wrote it; nothing he said matches.');
-        const holding = swarm.holdingWords(a.words);
-        if (holding) throw new BoardRefusal(holding);
-        const id = a.auth || `a${board.state.auths.size + 1}`;
-        board.do('lead', { type: 'authorize', id, words: a.words, scope: a.scope ?? '', operations: list(a.operations) as Operation[], policy: swarm.policy });
-        return `Recorded authorization ${id}.`;
-      }
-      case 'task': { const held = swarm.ownerRefusal(['task'], a.auth); if (held) throw new BoardRefusal(held); }
-        board.do('lead', { type: 'create', task: taskSpec(swarm, a, a.auth) }); swarm.kick(); return `Task ${a.task} is on the board; the orchestrator takes it from here.`;
+      case 'task': said(); board.do('lead', { type: 'create', task: taskSpec(swarm, a) }); swarm.kick(); return `Task ${a.task} is on the board; the orchestrator takes it from here.`;
       case 'accept': board.do('lead', { type: 'accept', task: a.task }); swarm.kick(); return `${a.task} accepted.`;
       case 'send_back': board.do('lead', { type: 'send_back', task: a.task, reason: a.reason }); return `${a.task} sent back.`;
       case 'cancel': board.do('lead', { type: 'cancel', task: a.task, reason: a.reason }); swarm.kick(); return `${a.task} cancelled.`;
-      case 'hold': case 'resume': case 'cancel_auth': case 'supersede':
-        board.do('lead', { type: 'auth', id: a.auth, to: a.action === 'hold' ? 'held' : a.action === 'resume' ? 'active' : a.action === 'cancel_auth' ? 'cancelled' : 'superseded', by: a.by });
-        swarm.kick(); return `Authorization ${a.auth}: ${a.action} done.`;
+      case 'hold': case 'go': said(); board.do('lead', { type: a.action, words: a.words }); swarm.kick(); return a.action === 'hold' ? 'The swarm is on hold; nothing new starts until his go.' : 'Hold lifted.';
       case 'resolve': board.do('lead', { type: 'resolve', todo: a.todo, note: a.reason }); return `To-do ${a.todo} resolved.`;
     }
     throw new BoardRefusal(`Unknown action ${a.action}.`);
   } });
 
-const RELAY_ACTIONS = ['status', 'start', 'accept', 'send_back', 'cancel', 'guide', 'escalate', 'todo', 'unblock', 'create', 'integrate'] as const;
-/** The orchestrator's tool. It plans new tasks only under an authorization with 'plan'; the board refuses otherwise. */
+const RELAY_ACTIONS = ['status', 'start', 'accept', 'send_back', 'cancel', 'guide', 'escalate', 'todo', 'unblock', 'integrate'] as const;
+/** The orchestrator's tool. It runs the tasks the lead put on the board; only the lead creates tasks. */
 export const relayTool = (swarm: Swarm) => tool({ name: 'board', label: 'Swarm board (orchestrator)',
-  description: 'Run the swarm board. start: claim a queued or sent-back task and start a fresh worker with your brief (name the skill when you know the method). accept/send_back: settle reviewed work (accept only what meets its goal). cancel; guide: message a live worker; escalate: tell the lead what needs the lead or owner; todo: an owner decision; unblock; create: new task (only if its authorization lets you plan); integrate: land accepted repository work.',
+  description: 'Run the swarm board. start: claim a queued or sent-back task and start a fresh worker with your brief (name the skill when you know the method). accept/send_back: settle reviewed work (accept only what meets its goal). cancel; guide: message a live worker; escalate: tell the lead what needs the lead or owner; todo: an owner decision; unblock; integrate: land accepted repository work.',
   parameters: Type.Object({ action: StringEnum(RELAY_ACTIONS, 'What to do'), brief: opt(Type.String({ description: 'start: the worker\'s brief' })), text: opt(Type.String()),
-    reason: opt(Type.String()), auth: opt(Type.String()), ...TASK_FIELDS }),
+    reason: opt(Type.String()), ...TASK_FIELDS }),
   execute: async (a: Record<string, any>) => {
     const board = swarm.open();
     switch (a.action as typeof RELAY_ACTIONS[number]) {
@@ -99,8 +82,6 @@ export const relayTool = (swarm: Swarm) => tool({ name: 'board', label: 'Swarm b
       case 'escalate': board.do('orchestrator', { type: 'escalate', text: a.text, task: a.task }); swarm.kick(); return 'Escalated to the lead.';
       case 'todo': board.do('orchestrator', { type: 'todo', text: a.text, task: a.task }); return 'Added to the owner\'s to-dos.';
       case 'unblock': board.do('orchestrator', { type: 'unblock', task: a.task }); return `${a.task} unblocked.`;
-      case 'create': { const held = swarm.ownerRefusal(['task'], a.auth); if (held) throw new BoardRefusal(held); }
-        board.do('orchestrator', { type: 'create', task: taskSpec(swarm, a, a.auth) }); return `Task ${a.task} created.`;
       case 'integrate': return swarm.integrate(a.task);
     }
     throw new BoardRefusal(`Unknown action ${a.action}.`);

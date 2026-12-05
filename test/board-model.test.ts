@@ -9,7 +9,7 @@ import { emptyState, type Actor, type BoardState } from '../src/board/types.ts';
 
 type Step = { actor: Actor; cmd: Command };
 function alphabet(s: BoardState): Step[] {
-  const steps: Step[] = [{ actor: 'lead', cmd: { type: 'auth', id: 'a1', to: 'held' } }, { actor: 'lead', cmd: { type: 'auth', id: 'a1', to: 'active' } }];
+  const steps: Step[] = [{ actor: 'lead', cmd: { type: 'hold', words: 'stop' } }, { actor: 'lead', cmd: { type: 'go', words: 'go' } }];
   for (const t of ['t1', 't2']) {
     const n = s.tasks.get(t)!.attempts.length;
     if (n < 3) steps.push({ actor: 'orchestrator', cmd: { type: 'claim', task: t } });
@@ -28,9 +28,9 @@ function alphabet(s: BoardState): Step[] {
   if (pending) steps.push({ actor: 'system', cmd: { type: 'ack', delivery: pending } }, { actor: 'system', cmd: { type: 'ack', delivery: pending } });
   return steps;
 }
-const key = (s: BoardState) => JSON.stringify([s.auths.get('a1')!.state, ...[...s.tasks.values()].map(t => [t.state, t.attempts.map(a => a.state), t.review?.verdict, t.evidence?.kind]),
+const key = (s: BoardState) => JSON.stringify([!!s.hold, ...[...s.tasks.values()].map(t => [t.state, t.attempts.map(a => a.state), t.review?.verdict, t.evidence?.kind]),
   Math.min(2, [...s.deliveries.keys()].filter(id => !s.acked.has(id)).length)]);
-const snapshot = (s: BoardState) => JSON.stringify({ ...s, tasks: [...s.tasks], auths: [...s.auths], deliveries: [...s.deliveries], acked: [...s.acked], questions: [...s.questions], todos: [...s.todos] });
+const snapshot = (s: BoardState) => JSON.stringify({ ...s, tasks: [...s.tasks], auths: [...s.auths], hold: s.hold ?? null, deliveries: [...s.deliveries], acked: [...s.acked], questions: [...s.questions], todos: [...s.todos] });
 
 function invariants(s: BoardState) {
   for (const t of s.tasks.values()) {
@@ -49,9 +49,8 @@ test('every reachable state of a two-task world keeps the board\'s invariants', 
   const start = emptyState();
   let seq = 0;
   const run = (s: BoardState, actor: Actor, cmd: Command) => { const p = plan(s, actor, cmd, '2026-12-05T00:00:00.000Z', ++seq); if ('refused' in p) throw new Error(p.refused); p.commit(p.deliveries); };
-  run(start, 'lead', { type: 'authorize', id: 'a1', words: 'go', scope: 's', operations: ['research'], policy: 'v1' });
-  run(start, 'lead', { type: 'create', task: { id: 't1', auth: 'a1', title: 'one', goal: 'g' } });
-  run(start, 'lead', { type: 'create', task: { id: 't2', auth: 'a1', title: 'two', goal: 'g', deps: ['t1'] } });
+  run(start, 'lead', { type: 'create', task: { id: 't1', words: 'go', title: 'one', goal: 'g' } });
+  run(start, 'lead', { type: 'create', task: { id: 't2', words: 'go', title: 'two', goal: 'g', deps: ['t1'] } });
   const seen = new Set([key(start)]), queue = [start];
   let transitions = 0, refusals = 0;
   const reached = new Set<string>();

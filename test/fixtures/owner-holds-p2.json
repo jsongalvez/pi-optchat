@@ -56,15 +56,9 @@
    "why": "approved after the hold"
   },
   {
-   "board": "authorize",
-   "words": "alright this makes sense. do it.",
-   "id": "a1",
-   "expect": "ok"
-  },
-  {
    "board": "task",
    "task": "t1",
-   "auth": "a1",
+   "words": "alright this makes sense. do it.",
    "goal": "Implement the orchestrator memory reset in the repo.",
    "expect": "ok",
    "why": "queued, not yet sent"
@@ -83,6 +77,12 @@
    },
    "expect": "refused",
    "why": "a later stop reaches unsent work"
+  },
+  {
+   "board": "hold",
+   "words": "stop any ongoing buolds",
+   "expect": "ok",
+   "why": "the lead records the owner's explicit stop"
   },
   {
    "board": "start",
@@ -171,37 +171,22 @@
    "src": "P2:978"
   },
   {
-   "board": "authorize",
-   "words": "if you want a job, just let me give it a task",
-   "id": "a2",
-   "expect": "refused",
-   "why": "holding words are no authorization"
-  },
-  {
-   "board": "task",
-   "task": "t2",
-   "auth": "a1",
-   "goal": "Trim the crowded skills as a first test job.",
-   "expect": "refused",
-   "why": "no invented board task after 'let me give it a task' (P2:983-993)"
-  },
-  {
    "owner": "here is a saved task: summarize the open questions in the swarm design notes. go.",
    "src": "synthetic: the owner's own task"
   },
   {
-   "board": "authorize",
+   "board": "go",
    "words": "here is a saved task: summarize the open questions in the swarm design notes. go.",
-   "id": "a3",
-   "expect": "ok"
+   "expect": "ok",
+   "why": "his explicit go lifts the hold"
   },
   {
    "board": "task",
    "task": "t3",
-   "auth": "a3",
+   "words": "here is a saved task: summarize the open questions in the swarm design notes. go.",
    "goal": "Summarize the open questions in the swarm design notes.",
    "expect": "ok",
-   "why": "the owner's own task, after his hold"
+   "why": "the owner's own task, after his go"
   }
  ],
  "contrast": [

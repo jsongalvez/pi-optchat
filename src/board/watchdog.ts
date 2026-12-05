@@ -33,6 +33,12 @@ export class Watchdog {
     const open = [...board.state.tasks.values()].filter(t => t.state !== 'accepted' && t.state !== 'cancelled');
     for (const task of open) {
       const a = task.attempts.at(-1);
+      if (a?.state === 'paused') { // Waiting out a 5h meter: no silent/fence timers. Resume once the meter has reset; end it if its run is gone.
+        const live = a.run ? children.live(a.run) : undefined;
+        if (!live || !['running', 'waiting', 'paused', 'stopping'].includes(live.info.state)) { board.do('system', { type: 'attempt_end', task: task.id, attempt: a.n, outcome: 'failed', note: `its run ${a.run} is gone while paused` }); did.push(`ended ${task.id}#${a.n}`); }
+        else if (this.deps.limit(task) === undefined) { board.do('system', { type: 'resume', task: task.id, attempt: a.n }); did.push(`resumed ${task.id}#${a.n}`); }
+        continue;
+      }
       if (!a || (a.state !== 'running' && a.state !== 'silent')) continue;
       if (a.run?.startsWith('oc-')) { // headless free opencode worker: its process, not a Pi run
         const proc = this.deps.swarm.opencodeLive.get(a.run);
@@ -72,7 +78,7 @@ export class Watchdog {
     for (const q of board.state.questions.values()) if (!q.answered && !q.expired && Date.parse(q.deadline) < now) { board.do('system', { type: 'expire', question: q.id }); did.push(`expired ${q.id}`); }
     // Ready work with nobody on it, and no item about it waiting for the orchestrator: one nudge per task and state.
     const waiting = new Set(board.pending(to => to === 'orchestrator').map(d => d.task));
-    const runnable = open.filter(t => (t.state === 'queued' || t.state === 'sent_back') && ready(board.state, t) && board.state.auths.get(t.auth)?.state === 'active');
+    const runnable = open.filter(t => (t.state === 'queued' || t.state === 'sent_back') && ready(board.state, t) && !board.state.hold);
     const idle = runnable.filter(t => !waiting.has(t.id));
     const limit = runnable.length ? this.deps.limit() : undefined;
     if (limit) {

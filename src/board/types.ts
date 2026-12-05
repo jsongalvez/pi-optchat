@@ -7,12 +7,11 @@ export type Actor = 'owner' | 'lead' | 'orchestrator' | 'system' | `worker:${str
 /** Where a delivery goes. `reviewer:<task>` is woken by spawning a fresh reviewer; `worker:<task>#<n>` is a live attempt. */
 export type Recipient = 'lead' | 'orchestrator' | 'owner' | `reviewer:${string}` | `worker:${string}`;
 
-/** What an authorization lets the swarm do. `plan`: the orchestrator may plan and start new tasks itself (the owner asked it to
- * keep going); without it only tasks the lead created run. `push`: accepted writes may be integrated and pushed. */
+/** Old journals only: numbered authorizations are gone. A task now carries the owner's words (Task.words); the old records are
+ * replayed from board.jsonl (append-only, nothing lost) and closed once on load. */
 export const OPERATIONS = ['research', 'build', 'push', 'plan'] as const;
 export type Operation = typeof OPERATIONS[number];
-/** `held`: nothing new starts under it until resumed. `cancelled` and `superseded` are final. */
-export const AUTH_STATES = ['active', 'held', 'cancelled', 'superseded'] as const;
+export const AUTH_STATES = ['active', 'held', 'cancelled', 'superseded', 'closed'] as const;
 export type AuthState = typeof AUTH_STATES[number];
 /** The owner's approval, recorded once: `words` and `scope` never change; only `state` moves. */
 export interface Authorization {
@@ -24,9 +23,9 @@ export const TASK_STATES = ['queued', 'claimed', 'submitted', 'reviewed', 'accep
 export type TaskState = typeof TASK_STATES[number];
 export const BLOCK_REASONS = ['quota', 'disk', 'spend_cap', 'meter_unreadable', 'owner', 'dependency', 'integration'] as const;
 export type BlockReason = typeof BLOCK_REASONS[number];
-/** An attempt's closed state set. `silent`: no progress past its timer (not "hung": nobody can tell). `fenced`: superseded or
+/** An attempt's closed state set. `paused`: waiting for its service's 5-hour meter to reset (the board resumes it); `silent`: no progress past its timer (not "hung": nobody can tell). `fenced`: superseded or
  * expired; anything it submits later is refused, its artifacts kept. */
-export const ATTEMPT_STATES = ['running', 'silent', 'finished', 'failed', 'fenced'] as const;
+export const ATTEMPT_STATES = ['running', 'silent', 'paused', 'finished', 'failed', 'fenced'] as const;
 export type AttemptState = typeof ATTEMPT_STATES[number];
 
 /** What `submitted` needs. A commit must differ from its base; a file is frozen by its hash; no-change is a typed verdict with a reason. */
@@ -44,10 +43,14 @@ export interface Attempt {
   n: number; state: AttemptState; started: string; progress: string;
   /** The Children run doing it, once started. */
   run?: string; base?: string; clone?: string;
+  /** Set while paused: the service whose 5h meter is near its limit, and since when. */
+  pause?: { service: string; note: string; since: string };
 }
 export interface Review { verdict: 'pass' | 'send_back'; reason: string; by: Actor; at: string }
 export interface Task {
-  id: string; auth: string; title: string; goal: string; createdBy: Actor;
+  id: string; title: string; goal: string; createdBy: Actor;
+  /** The owner's exact words that asked for this work (provenance only; nothing checks it later). `auth`: old journals only. */
+  words?: string; auth?: string;
   /** The reviewer the board wakes on submission, fresh per submission. */
   reviewer: RunSpec & { context?: 'files' | 'none' };
   worker: RunSpec;
@@ -71,7 +74,10 @@ export interface Question { id: string; from: Actor; to: Actor; task: string; te
 
 export interface BoardState {
   seq: number;
+  /** Old records from before authorizations were dropped; all closed on load. */
   auths: Map<string, Authorization>;
+  /** The owner's explicit stop, recorded by the lead; lifted only by an explicit go. While set nothing new is created or started. */
+  hold?: { words: string; at: string };
   tasks: Map<string, Task>;
   /** Every delivery ever made, in order; `acked` holds the received ones. */
   deliveries: Map<string, Delivery & { at: string }>;

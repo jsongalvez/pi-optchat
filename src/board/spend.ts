@@ -10,12 +10,14 @@ import { execFileSync } from 'node:child_process';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import type { UsageEntry } from '../usage.ts';
 import type { Board } from './board.ts';
+import { cleanJunk, diskNote } from './disk.ts';
 import { freeGb } from './workspace.ts';
 import type { SwarmSettings } from './settings.ts';
 import type { BlockReason, Task } from './types.ts';
 
 export const COVERAGE = 'board runs only; not the main chat or shell-started pi -p/agy/opencode';
-export type Block = { reason: Extract<BlockReason, 'quota' | 'disk' | 'spend_cap' | 'meter_unreadable'>; note: string };
+/** `pause`: only the service's 5-hour meter is near its limit: running work on it pauses at a safe point and the board resumes it after the reset; new starts wait. */
+export type Block = { reason: Extract<BlockReason, 'quota' | 'disk' | 'spend_cap' | 'meter_unreadable'>; note: string; pause?: { service: string } };
 export interface Spent { usd: number; tokens: number; cacheRead: number; unknown: number }
 const zero = (): Spent => ({ usd: 0, tokens: 0, cacheRead: 0, unknown: 0 });
 
@@ -36,12 +38,14 @@ export function readQuota(command: string): QuotaReading | undefined {
 export const providerOf = (model: string | undefined) => model?.includes('/') ? model.slice(0, model.indexOf('/')) : undefined;
 /** The quota percent that gates a run of this provider: a plain reading's percent, else the highest window of the provider's own
  * service; a provider with no service, or a service with no window in the reading, is unreadable, never unmetered. */
-function quotaFor(q: QuotaReading, provider: string | undefined, services: Record<string, string>): { percent: number; service?: string } | { unreadable: string } {
+function quotaFor(q: QuotaReading, provider: string | undefined, services: Record<string, string>): { percent: number; service?: string; fiveHour?: number } | { unreadable: string } {
   if (q.percent !== undefined) return { percent: q.percent };
   const service = provider ? services[provider] : undefined;
   if (!service) return { unreadable: `No quota service is set for provider ${provider ?? '(unknown)'} (setting quotaServices).` };
-  const own = Object.entries(q.windows).filter(([k]) => k.split('.')[0] === service).map(([, p]) => p);
-  return own.length ? { percent: Math.max(...own), service } : { unreadable: `The quota reading has no window for ${service} (provider ${provider}).` };
+  const mine = Object.entries(q.windows).filter(([k]) => k.split('.')[0] === service);
+  // The 5-hour window has no hard cap: it is reported apart, so a high 5h alone pauses work rather than refusing it.
+  const own = mine.filter(([k]) => k.split('.')[1] !== 'five_hour').map(([, p]) => p), five = mine.filter(([k]) => k.split('.')[1] === 'five_hour').map(([, p]) => p);
+  return mine.length ? { percent: own.length ? Math.max(...own) : 0, service, ...five.length ? { fiveHour: Math.max(...five) } : {} } : { unreadable: `The quota reading has no window for ${service} (provider ${provider}).` };
 }
 
 export class Spend {
@@ -49,7 +53,9 @@ export class Spend {
   constructor(private readonly board: () => Board, private readonly usage: () => readonly UsageEntry[], private readonly settings: () => SwarmSettings,
     private readonly runTask: (runId: string) => string | undefined, private readonly now = () => Date.now(),
     /** Receipts of free opencode runs: $0, counted by tokens; a run without a count shows as unknown, never as zero tokens. */
-    private readonly free: () => readonly { task: string; tokens?: { input: number; output: number } }[] = () => []) {}
+    private readonly free: () => readonly { task: string; tokens?: { input: number; output: number } }[] = () => [],
+    /** Disk: free space and the board's own cleanup (both faked in tests); `logFreed` says what a cleanup deleted. */
+    private readonly disk: { free?: (path: string) => number; cleanup?: () => string[]; logFreed?: (lines: string[]) => void } = {}) {}
   /** What each task's runs spent, from the usage ledger. */
   byTask() {
     const totals = new Map<string, Spent>();
@@ -81,9 +87,9 @@ export class Spend {
   /** Why a new run, or another request of a running one, may not go ahead now; undefined when it may. */
   check(task: Task | undefined, { starting = false, provider, free = false }: { starting?: boolean; provider?: string; free?: boolean } = {}): Block | undefined {
     const s = this.settings();
-    if (starting) for (const path of [s.cloneRoot, '/']) {
-      const free = freeGb(path);
-      if (free < s.minFreeGb) return { reason: 'disk', note: `${free.toFixed(1)} GB free on ${path}, under the ${s.minFreeGb} GB limit.` };
+    if (starting) {
+      const note = diskNote([s.cloneRoot, '/'], { minFreeGb: s.minFreeGb, stopFreeGb: s.stopFreeGb }, this.disk.free ?? freeGb, this.disk.cleanup ?? (() => cleanJunk(this.board().state, s.cloneRoot, Date.now())), this.disk.logFreed);
+      if (note) return { reason: 'disk', note };
     }
     if (s.quotaCommand && !free) { // A verified free opencode run uses no subscription: only disk and the board's own caps apply.
       const q = this.quotaReading();
@@ -92,6 +98,8 @@ export class Spend {
       if (age > s.quotaMaxAgeMinutes) return { reason: 'meter_unreadable', note: `The newest quota reading is ${Math.round(age)} minutes old.` };
       const own = quotaFor(q, provider, s.quotaServices);
       if ('unreadable' in own) return { reason: 'meter_unreadable', note: own.unreadable };
+      if (own.percent < s.quotaStopPercent && own.fiveHour !== undefined && own.fiveHour >= s.quotaStopPercent)
+        return { reason: 'quota', pause: { service: own.service! }, note: `${own.service} 5h meter at ${own.fiveHour}% (pause at ${s.quotaStopPercent}%); work resumes after its reset.` };
       if (own.percent >= s.quotaStopPercent) return { reason: 'quota', note: `Subscription quota${own.service ? ` (${own.service})` : ''} at ${own.percent}% (stop at ${s.quotaStopPercent}%).` };
     }
     const spent = this.byTask();
@@ -126,7 +134,7 @@ export class Spend {
 
 const REQUESTS = new Set(['stream', 'streamSimple', 'streamDeferred']), CALLS = new Set(['complete', 'completeSimple', 'classify', 'generateImages']);
 /** A model runtime whose every request first asks 'denied'; a denied request ends as a model error and never goes out. */
-export function gatedRuntime<R extends object>(base: R, denied: (model?: { provider?: string }) => string | undefined): R {
+export function gatedRuntime<R extends object>(base: R, denied: (model?: { provider?: string }) => string | undefined | Promise<string | undefined>): R {
   const refusal = (model: { api?: string; provider?: string; id?: string } | undefined, why: string): AssistantMessage => ({ role: 'assistant', content: [], api: model?.api as never, provider: model?.provider ?? '',
     model: model?.id ?? '', stopReason: 'error', errorMessage: `Swarm limit: ${why}`, timestamp: Date.now(),
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } });
@@ -136,12 +144,21 @@ export function gatedRuntime<R extends object>(base: R, denied: (model?: { provi
     if (typeof key === 'string' && REQUESTS.has(key)) return (model: never, ...rest: unknown[]) => {
       const why = denied(model);
       if (!why) return (value as Function).call(target, model, ...rest);
+      if (typeof why !== 'string') { // A pause: wait here (the request has not gone out), then send it, or end it as a refusal.
+        const out = createAssistantMessageEventStream();
+        void why.then(async refused => {
+          if (refused) { out.push({ type: 'error', reason: 'error', error: refusal(model, refused) }); out.end(); return; }
+          for await (const event of (value as Function).call(target, model, ...rest)) out.push(event);
+          out.end();
+        }).catch(error => { out.push({ type: 'error', reason: 'error', error: refusal(model, String(error)) }); out.end(); });
+        return out;
+      }
       const stream = createAssistantMessageEventStream(), message = refusal(model, why);
       queueMicrotask(() => { stream.push({ type: 'error', reason: 'error', error: message }); stream.end(); });
       return stream;
     };
-    if (typeof key === 'string' && CALLS.has(key)) return (model: never, ...rest: unknown[]) => {
-      const why = denied(model);
+    if (typeof key === "string" && CALLS.has(key)) return async (model: never, ...rest: unknown[]) => {
+      const why = await denied(model);
       return why ? Promise.reject(new Error(`Swarm limit: ${why}`)) : (value as Function).call(target, model, ...rest);
     };
     return value.bind(target);
