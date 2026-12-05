@@ -43,14 +43,32 @@ const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, 
 });
 /** Whether a failed reply is worth asking again: pi-ai's `isRetryableAssistantError`, passed in by the host. */
 export type Retryable = (reply: AssistantMessage) => boolean;
-/** Pi's agent loop retries a dropped connection itself; streamSimple doesn't, so a transient error is asked again before it surfaces. */
+/** Waits before each retry of a transient reply (429, rate_limit_error, overloaded, 5xx), before jitter. */
+export const RETRY_DELAYS = [5000, 15000, 45000] as const;
+/** The most time one call spends waiting across all its retries. */
+export const RETRY_BUDGET_MS = 120_000;
+/** The wait a provider asked for in its error text ("retry-after: 30", "retry after 2s", "retry in 1.5s"), in ms; undefined if none is valid. */
+export function retryAfterMs(reply: AssistantMessage) {
+  const m = /retry[-_ ]?(?:after|in)\W{0,4}(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?)?/i.exec(reply.errorMessage ?? '');
+  if (!m) return undefined;
+  const ms = Number(m[1]) * (m[2] && /^m/i.test(m[2]) ? 1 : 1000);
+  return Number.isFinite(ms) && ms >= 0 ? ms : undefined;
+}
+export interface RetryEnv { sleep?: (ms: number, signal?: AbortSignal) => Promise<void>; random?: () => number; budgetMs?: number }
+/** Pi's agent loop retries a dropped connection itself; streamSimple doesn't, so a transient error is asked again before it surfaces.
+ * Each wait is the scheduled delay plus up to 25% jitter, or the provider's retry-after if longer; when the next wait would pass the
+ * budget, the reply is returned as it is. Every reply, retried or not, goes to `onReply`. */
 export async function retryTransient(ask: () => Promise<AssistantMessage>, onReply: (reply: AssistantMessage) => void, retryable: Retryable,
-  delays: readonly number[] = [1000, 2000], signal?: AbortSignal) {
+  delays: readonly number[] = RETRY_DELAYS, signal?: AbortSignal, { sleep: wait = sleep, random = Math.random, budgetMs = RETRY_BUDGET_MS }: RetryEnv = {}) {
+  let waited = 0;
   for (let retry = 0; ; retry++) {
     const reply = await ask();
     onReply(reply);
-    if (retry >= delays.length || !retryable(reply)) return reply;
-    await sleep(delays[retry], signal);
+    if (retry >= delays.length || reply.stopReason === 'aborted' || !retryable(reply)) return reply;
+    const ms = Math.max(Math.round(delays[retry] * (1 + 0.25 * random())), retryAfterMs(reply) ?? 0);
+    if (waited + ms > budgetMs) return reply;
+    waited += ms;
+    await wait(ms, signal);
   }
 }
 
