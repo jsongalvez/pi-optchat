@@ -204,15 +204,16 @@ export class Swarm {
     // A hold the owner gave after this task was queued stops it here, before anything is claimed or spent.
     const held = this.ownerRefusal([...briefPhases(`${task.goal}\n${brief}`), ...task.repo ? ['build' as const] : []], task.auth);
     if (held) throw new BoardRefusal(held);
-    const chosen = roleChoice(this.dir, 'worker', run, task.worker);
+    // The task's pinned worker (set by the lead) wins over the orchestrator's start choice.
+    const chosen = roleChoice(this.dir, 'worker', task.worker, run);
     if (chosen.model.startsWith(OPENCODE_PREFIX)) return this.startOpencode(task, brief, chosen);
-    const blocked = this.admit(task, 'worker', run.model);
+    const blocked = this.admit(task, 'worker', chosen.model);
     if (blocked) { board.do('system', { type: 'block', task: id, reason: blocked.reason, note: blocked.note }); return `Not started: ${blocked.note}`; }
     if (task.repo && !this.deps.workspace) throw new BoardRefusal('Repository tasks need worker clones, which this Pi has not set up.');
     const n = task.attempts.length + 1;
     const space = task.repo ? this.deps.workspace!.prepare(task, n) : undefined;
     board.do('orchestrator', { type: 'claim', task: id, ...space ?? {} });
-    const { model, thinking } = roleChoice(this.dir, 'worker', run, task.worker) as { model: string; thinking?: RunTask['thinking'] };
+    const { model, thinking } = chosen as { model: string; thinking?: RunTask['thinking'] };
     try {
       const runId = await this.deps.children().spawnBound({ task: workerBrief(board.state.tasks.get(id)!, brief), title: `${id}#${n}`, cwd: space?.clone ?? this.deps.cwd(),
         memory: 'none', model, ...thinking ? { thinking } : {} }, space?.clone ?? this.deps.cwd(), { role: 'worker', task: id, attempt: n });

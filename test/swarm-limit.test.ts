@@ -135,7 +135,8 @@ test('a task with no model gets the settings default (Sonnet when unset), never 
   writeFileSync(join(board, 'settings.json'), JSON.stringify({ worker: { model: 'opencode-go/x', thinking: 'low' } }));
   assert.deepEqual(roleChoice(board, 'worker', {}, {}), { model: 'opencode-go/x', thinking: 'low' }, 'configured worker default');
   assert.equal(roleChoice(board, 'reviewer', {}).model, 'anthropic/claude-sonnet-5-5', 'reviewer unaffected by worker key');
-  assert.deepEqual(roleChoice(board, 'worker', { model: 'anthropic/claude-opus-5' }, { model: 'a/b' }), { model: 'anthropic/claude-opus-5', thinking: undefined }, 'start choice beats task and settings');
+  // Guards quota: a task pinned to a free worker must not run on the orchestrator's paid pick.
+  assert.deepEqual(roleChoice(board, 'worker', { model: 'opencode/tinsel-alpha-free', thinking: 'max' }, { model: 'anthropic/claude-sonnet-5-5' }), { model: 'opencode/tinsel-alpha-free', thinking: 'max' }, 'task pin beats start choice and settings');
   assert.deepEqual(roleChoice(board, 'reviewer', { model: 'anthropic/claude-opus-5', thinking: 'high' }), { model: 'anthropic/claude-opus-5', thinking: 'high' }, 'task reviewer override');
   assert.deepEqual(roleChoice(board, 'worker', { thinking: 'high' }), { model: 'opencode-go/x', thinking: 'high' }, 'thinking alone keeps the default model');
 });
