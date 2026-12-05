@@ -14,13 +14,13 @@ import { logMessage } from '../transcript.ts';
 import type { BoardBinding, RunInfo } from '../run-record.ts';
 import { Board, BoardRefusal, boardDirectory } from './board.ts';
 import { deliveryTag, drain, Serial } from './inbox.ts';
-import { current, workerActor } from './reduce.ts';
+import { current, reviewerActor, workerActor } from './reduce.ts';
 import { projection, statusText } from './status.ts';
 import { leadTool, relayTool, reviewerTools, workerTools } from './tools.ts';
 import type { Delivery, Task } from './types.ts';
 import { RELAY_RULES, reviewerBrief, workerBrief } from './prompts.ts';
-import { readSettings, roleChoice } from './settings.ts';
-import { appendReceipt, assertListed, freeOpencodeId, OPENCODE_PREFIX, parseTokens, readReceipts, startOpencode, type Live } from './opencode.ts';
+import { readSettings, reviewerChoice, ROLE_DEFAULT, roleChoice } from './settings.ts';
+import { appendReceipt, appendRunLog, assertListed, freeLimitHit, freeOpencodeId, OPENCODE_PREFIX, parseReviewVerdict, parseTokens, readReceipts, startOpencode, type Live } from './opencode.ts';
 import { containedSha, repoPath } from './destination.ts';
 import { buildEvidence, tryGit } from './evidence.ts';
 import { COVERAGE, gatedRuntime, providerOf, Spend, type Block } from './spend.ts';
@@ -77,8 +77,10 @@ export class Swarm {
     if (deps.usage) this.spend = new Spend(() => this.open(), deps.usage, () => this.settings(), run => this.runTask(run), undefined, () => readReceipts(this.dir),
       { logFreed: lines => { try { logFreed(this.dir, lines); } catch { /* the log is a courtesy; freeing space matters more */ } this.deps.warn(`Low disk: freed ${lines.join('; ')}`); } });
   }
-  /** Live headless opencode workers by their run name ('oc-<task>#<n>'): not Pi runs, so the watchdog asks here. */
+  /** Live headless opencode runs by their run name ('oc-<task>#<n>' workers, 'oc-review-<task>#<n>' reviewers): not Pi runs, so the watchdog asks here for workers. */
   readonly opencodeLive = new Map<string, Live>();
+  /** freeOnly pins already logged by this swarm, so a paid pin is said once, never run (settings.ts). */
+  private readonly freeOnlyLogged = new Set<string>();
   settings() { return readSettings(this.dir); }
   /** The task a run's spend counts toward; the relay's runs and its summaries count toward the swarm as '(orchestrator)'. */
   private runTask(run: string) {
@@ -87,12 +89,27 @@ export class Swarm {
     return b ? b.task ?? RELAY_TASK : undefined;
   }
   /** Why a new run may not start now (disk, its own model's quota, caps); undefined when it may. 'model' is the run's provider/id
-   * when the caller already chose it; else a worker's or reviewer's model is the task's, else the settings' worker/reviewer, else Sonnet
-   * (roleChoice); the relay's is its own. The profile's subagent model is used only if a role's model cannot be determined. */
+   * when the caller already chose it; else a worker's model is roleChoice's, a reviewer's is reviewerChoice's (free worker included);
+   * the relay's is its own. The profile's subagent model is used only if a role's model cannot be determined. A free opencode
+   * worker or reviewer skips the quota stop. */
   admit(task: Task | undefined, role: BoardBinding['role'], model?: string): Block | undefined {
-    if (role !== 'orchestrator') model = roleChoice(this.dir, role, { model }, task?.[role]).model;
+    if (role !== 'orchestrator') model = model ? roleChoice(this.dir, role, { model }, task?.[role]).model
+      : role === 'reviewer' ? reviewerChoice(this.dir, task ?? { worker: {}, reviewer: {} }).model
+      : roleChoice(this.dir, role, task?.worker).model;
     else model ??= this.deps.relayModel().model;
-    return this.spend?.check(task, { starting: true, provider: model ? providerOf(model) : this.deps.subagentProvider?.(), free: role === 'worker' && !!freeOpencodeId(model, this.settings()) });
+    return this.spend?.check(task, { starting: true, provider: model ? providerOf(model) : this.deps.subagentProvider?.(), free: (role === 'worker' || role === 'reviewer') && !!freeOpencodeId(model, this.settings()) });
+  }
+  /** freeOnly, said once: a task/start pin that is not a free opencode model is logged (warn and a board notice) and never run;
+   * the run goes on the settings' free model instead. Free pins and no pin say nothing. */
+  private logFreeOnlyOverride(task: Task, role: 'worker' | 'reviewer', pinned: string | undefined, effective: string) {
+    if (!pinned || pinned === effective || !this.settings().freeOnly || freeOpencodeId(pinned, this.settings())) return;
+    const key = `${task.id}:${role}:${pinned}->${effective}`;
+    if (this.freeOnlyLogged.has(key)) return;
+    this.freeOnlyLogged.add(key);
+    const text = `freeOnly: the ${role} pin ${pinned} for ${task.id} is not a free opencode model and was not run; ${task.id} runs on ${effective} instead.`;
+    if ([...this.open().state.deliveries.values()].some(d => d.text === text)) return; // already logged by an earlier swarm instance
+    this.deps.warn(text);
+    try { this.open().do('system', { type: 'notice', task: task.id, text }); } catch (e) { this.deps.warn(`freeOnly notice: ${String(e)}`); }
   }
   get relayBusy() { return this.relayRun !== undefined; }
   watchdog() {
@@ -224,8 +241,10 @@ export class Swarm {
     // An owner hold recorded after this task was queued stops it here, before anything is claimed or spent.
     const held = this.holdRefusal();
     if (held) throw new BoardRefusal(held);
-    // The task's pinned worker (set by the lead) wins over the orchestrator's start choice.
+    // The task's pinned worker (set by the lead) wins over the orchestrator's start choice; under freeOnly the settings' free
+    // worker wins over both, and a paid pin is logged once here, before any claim.
     const chosen = roleChoice(this.dir, 'worker', task.worker, run);
+    this.logFreeOnlyOverride(task, 'worker', task.worker?.model ?? run.model, chosen.model);
     if (chosen.model.startsWith(OPENCODE_PREFIX)) return this.startOpencode(task, brief, chosen);
     const blocked = this.admit(task, 'worker', chosen.model);
     if (blocked) { board.do('system', { type: 'block', task: id, reason: blocked.reason, note: blocked.note }); return `Not started: ${blocked.note}`; }
@@ -251,7 +270,7 @@ export class Swarm {
     if (!id) throw new BoardRefusal(`${chosen.model} is not a free opencode model (id ending -free, or in settings freeModels); only free ones run, never a paid substitute.`);
     if (!task.repo || !this.deps.workspace) throw new BoardRefusal('An opencode worker needs a repository task and worker clones.');
     try { assertListed(id); } catch (e) { throw new BoardRefusal(`${String(e instanceof Error ? e.message : e)}; not started.`); }
-    if (this.opencodeLive.size >= settings.opencodeConcurrency) return `Not started: ${this.opencodeLive.size} opencode workers already run (setting opencodeConcurrency ${settings.opencodeConcurrency}).`;
+    if (this.opencodeLive.size >= settings.opencodeConcurrency) return `Not started: ${this.opencodeLive.size} opencode runs already run (setting opencodeConcurrency ${settings.opencodeConcurrency}).`;
     const blocked = this.admit(task, 'worker', chosen.model);
     if (blocked) { board.do('system', { type: 'block', task: task.id, reason: blocked.reason, note: blocked.note }); return `Not started: ${blocked.note}`; }
     const n = task.attempts.length + 1, space = this.deps.workspace.prepare(task, n);
@@ -272,8 +291,11 @@ export class Swarm {
   private watchOpencode(done: Promise<{ code: number | null; out: string }>, taskId: string, n: number, name: string, model: string) {
     void done.then(r => { if (!this.closed) this.opencodeEnded(taskId, n, name, model, r); }).catch(e => { if (!this.closed) this.deps.warn(`opencode end: ${String(e)}`); });
   }
+  /** A finished headless run's stdout, kept in the shared per-run log (workers and reviewers alike); a logging failure never costs the verdict or submission. */
+  private logRun(name: string, out: string) { try { appendRunLog(this.dir, name, out); } catch (e) { this.deps.warn(`run log ${name}: ${String(e)}`); } }
   private opencodeEnded(taskId: string, n: number, name: string, model: string, r: { code: number | null; out: string }) {
     this.opencodeLive.delete(name);
+    this.logRun(name, r.out);
     const board = this.open(), task = board.state.tasks.get(taskId), attempt = task?.attempts[n - 1];
     appendReceipt(this.dir, { task: taskId, attempt: n, model, tier: 'free', usd: 0, tokens: parseTokens(r.out), exit: r.code, at: board.date().toISOString() });
     if (!task || !attempt || (attempt.state !== 'running' && attempt.state !== 'silent')) return; // fenced or cancelled meanwhile: nothing it did counts
@@ -288,12 +310,82 @@ export class Swarm {
   private async startReviewer(d: Delivery) {
     const board = this.open(), task = d.task ? board.state.tasks.get(d.task) : undefined, attempt = task && current(task);
     if (!task || !attempt || task.state !== 'submitted') return; // Superseded meanwhile: the item is simply received.
-    const blocked = this.admit(task, 'reviewer');
+    const chosen = reviewerChoice(this.dir, task);
+    this.logFreeOnlyOverride(task, 'reviewer', task.reviewer?.model, chosen.model);
+    const blocked = this.admit(task, 'reviewer', chosen.model);
     if (blocked) throw new Error(`reviewer held: ${blocked.note}`);
     const e = task.evidence, cwd = e?.kind === 'commit' ? e.repo : attempt.clone ?? this.deps.cwd();
-    const { model, thinking } = roleChoice(this.dir, 'reviewer', task.reviewer);
-    await this.deps.children().spawnBound({ task: reviewerBrief(task, d.text), title: `review ${task.id}#${attempt.n}`, cwd, memory: 'none', context: task.reviewer.context ?? 'none',
-      model, ...thinking ? { thinking: thinking as RunTask['thinking'] } : {} }, cwd, { role: 'reviewer', task: task.id, attempt: attempt.n, delivery: d.id });
+    if (chosen.model.startsWith(OPENCODE_PREFIX)) { this.startOpencodeReviewer(task, attempt.n, d, chosen, cwd, false); return; }
+    await this.startPiReviewer(task, attempt.n, d, cwd, chosen);
+  }
+  /** A Pi reviewer: the original route, used when the reviewer's model is not an opencode one (and as the free-limit fallback). */
+  private async startPiReviewer(task: Task, n: number, d: Pick<Delivery, 'id' | 'text'>, cwd: string, chosen: { model: string; thinking?: string }) {
+    const { model, thinking } = chosen;
+    await this.deps.children().spawnBound({ task: reviewerBrief(task, d.text), title: `review ${task.id}#${n}`, cwd, memory: 'none', context: task.reviewer.context ?? 'none',
+      model, ...thinking ? { thinking: thinking as RunTask['thinking'] } : {} }, cwd, { role: 'reviewer', task: task.id, attempt: n, delivery: d.id });
+  }
+  /** The Pi model a free-limit fallback reviews on: a paid settings reviewer if one is set, else Sonnet; never an opencode model. */
+  private piReviewerChoice(): { model: string; thinking: string } {
+    const set = this.settings().reviewer;
+    return set && !set.model.startsWith(OPENCODE_PREFIX) ? { ...set } : { ...ROLE_DEFAULT };
+  }
+  /** A free opencode reviewer, like a free worker (startOpencode): the same exact-free-model and listing checks, the same
+   * concurrency cap, read-only by its brief in the submitted clone, with the verdict parsed from its last line when it ends. It
+   * never substitutes a paid model: the only Pi fallback is a derived (unpinned, non-freeOnly) reviewer whose free route is
+   * unavailable (unlisted, or a free-limit 429). */
+  private startOpencodeReviewer(task: Task, n: number, d: Pick<Delivery, 'id' | 'text'>, chosen: { model: string; thinking?: string }, cwd: string, retry: boolean) {
+    const settings = this.settings(), id = freeOpencodeId(chosen.model, settings);
+    if (!id) throw new Error(`${chosen.model} is not a free opencode model (id ending -free, or in settings freeModels); reviewer not started, never a paid substitute.`);
+    try { assertListed(id); } catch (e) {
+      if (!task.reviewer?.model && !settings.freeOnly) { // the free route itself is unavailable, and no pin demands it: Pi reviews instead
+        void this.startPiReviewer(task, n, d, cwd, this.piReviewerChoice()).catch(err => this.deps.warn(`Pi reviewer fallback for ${task.id}#${n}: ${String(err)}`));
+        return;
+      }
+      throw new Error(`${String(e instanceof Error ? e.message : e)}; reviewer not started.`);
+    }
+    if (this.opencodeLive.size >= settings.opencodeConcurrency) throw new Error(`reviewer held: ${this.opencodeLive.size} opencode runs already run (setting opencodeConcurrency ${settings.opencodeConcurrency}).`);
+    const name = `oc-review-${task.id}#${n}`, model = `${OPENCODE_PREFIX}${id}`;
+    const prompt = [reviewerBrief(task, d.text, true),
+      ...retry ? ['This is a retry: your previous run ended without a parseable verdict line. End with exactly one last line of JSON: {"verdict":"pass","reason":"..."} or {"verdict":"send_back","reason":"..."}.'] : []].join('\n\n');
+    const { live, done } = startOpencode(id, chosen.thinking ?? 'max', prompt, cwd);
+    this.opencodeLive.set(name, live);
+    void done.then(r => { if (!this.closed) return this.opencodeReviewerEnded(task, n, name, model, chosen, r, retry, d, cwd); }).catch(e => { if (!this.closed) this.deps.warn(`opencode reviewer end: ${String(e)}`); });
+  }
+  /** A free reviewer ended: its stdout is in the shared per-run log and receipted like a worker's; a parseable last-line verdict is
+   * recorded exactly as a Pi reviewer's board_review call would. No parseable verdict: notice 'reviewer ended without a verdict',
+   * one retry on the free route, then escalate (a free-limit fallback to Pi only for an unpinned reviewer, above). */
+  private async opencodeReviewerEnded(task0: Task, n: number, name: string, model: string, chosen: { model: string; thinking?: string }, r: { code: number | null; out: string }, retry: boolean, d: Pick<Delivery, 'id' | 'text'>, cwd: string) {
+    this.opencodeLive.delete(name);
+    this.logRun(name, r.out);
+    const board = this.open(), task = board.state.tasks.get(task0.id);
+    appendReceipt(this.dir, { task: task0.id, attempt: n, model, tier: 'free', usd: 0, tokens: parseTokens(r.out), exit: r.code, at: board.date().toISOString() });
+    if (!task || current(task)?.n !== n || task.state !== 'submitted') return; // settled or superseded meanwhile: nothing it said counts
+    const verdict = parseReviewVerdict(r.out);
+    if (verdict) {
+      try { board.do(reviewerActor(task.id, n), { type: 'review', task: task.id, verdict: verdict.verdict, reason: verdict.reason }); this.kick(); return; }
+      catch (e) { this.deps.warn(`free reviewer verdict for ${task.id}#${n} refused: ${String(e)}`); }
+    }
+    const detail = `free run ${name} exited ${r.code}: ${r.out.trim().slice(-600)}`;
+    if (!retry) {
+      board.do('system', { type: 'notice', task: task.id, text: `The reviewer of ${task.id}#${n} ended without a verdict (${detail}); retrying once on the free route.`.slice(0, 1500) });
+      try { this.startOpencodeReviewer(task, n, d, chosen, cwd, true); }
+      catch (e) { this.deps.warn(`free reviewer retry for ${task.id}#${n}: ${String(e)}`); this.escalateReviewer(task.id, n, `${detail}; retry could not start: ${String(e instanceof Error ? e.message : e)}`); }
+      this.kick(); return;
+    }
+    if (freeLimitHit(r.out, r.code) && !task.reviewer?.model && !this.settings().freeOnly) {
+      board.do('system', { type: 'notice', task: task.id, text: `The reviewer of ${task.id}#${n} ended without a verdict (${detail}); the free limit was hit, falling back to a Pi reviewer.`.slice(0, 1500) });
+      try { await this.startPiReviewer(task, n, d, cwd, this.piReviewerChoice()); }
+      catch (e) { this.escalateReviewer(task.id, n, `${detail}; Pi fallback could not start: ${String(e instanceof Error ? e.message : e)}`); }
+      this.kick(); return;
+    }
+    this.escalateReviewer(task.id, n, detail);
+    this.kick();
+  }
+  /** A reviewer gave no verdict even after its retry: say so on the board (the orchestrator's exception) and leave the owner a to-do. */
+  private escalateReviewer(taskId: string, n: number, detail: string) {
+    const board = this.open();
+    board.do('system', { type: 'notice', task: taskId, text: `The reviewer of ${taskId}#${n} ended without a verdict: ${detail}`.slice(0, 1500) });
+    board.do('system', { type: 'todo', task: taskId, text: `${taskId}#${n}: reviewer ended without a verdict twice and no verdict was recorded (${detail}); escalated for a human decision.`.slice(0, 1500) });
   }
   integrate(id: string): Promise<string> | string {
     if (!this.deps.workspace) throw new BoardRefusal('Integration needs worker clones, which this Pi has not set up.');

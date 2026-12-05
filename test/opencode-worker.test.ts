@@ -1,5 +1,6 @@
 // Guards money and quota on the free opencode route: spawn args and cwd (never a paid model), $0 free-tier tokens parsed from the
-// process's own output, quota stop bypassed only for the exact free model while the disk stop and concurrency cap still hold.
+// process's own output, quota stop bypassed only for the exact free model while the disk stop and concurrency cap still hold. A
+// free worker's submission is reviewed on the same free route (verdict line parsed and recorded, $0 receipt).
 import { test } from 'node:test';
 import { scratch } from './scratch.ts';
 import assert from 'node:assert/strict';
@@ -23,6 +24,7 @@ test('free opencode worker: spawn args, cwd=clone, $0 tokens, quota bypass, disk
     writeFileSync(join(bin, 'opencode'), `#!/bin/bash
 if [ "$1" = models ]; then printf 'opencode/big-pickle\\nopencode/tinsel-alpha-free\\n'; exit 0; fi
 echo "$PWD|$*" >> ${log}
+case "$*" in *"You review"*) echo '{"type":"step_finish","part":{"tokens":{"input":10,"output":1}}}'; echo '{"verdict":"pass","reason":"checks passed"}'; exit 0;; esac
 echo x >> work.txt; git add work.txt; git -c user.email=a@b -c user.name=w commit -qm work
 echo '{"type":"step_finish","part":{"tokens":{"input":120,"output":7,"reasoning":0,"cache":{"read":0,"write":0}}}}'
 echo '{"type":"step_finish","part":{"tokens":{"input":30,"output":3}}}'
@@ -63,11 +65,15 @@ sleep ${'$'}{OC_SLEEP:-0}
     assert.match(await swarm.startWorker('t2', 'b', {}), /Not started.*opencodeConcurrency/, 'cap of one running worker');
     await until('t1 submitted', () => board.state.tasks.get('t1')?.state === 'submitted');
     delete process.env.OC_SLEEP;
+    // The free worker's reviewer runs on the same free route, not Sonnet: its verdict is recorded before these reads.
+    await until('t1 reviewed by the free reviewer', () => board.state.tasks.get('t1')?.state === 'reviewed');
 
     const [call] = readFileSync(log, 'utf8').trim().split('\n'), clone = board.state.tasks.get('t1')!.attempts[0].clone!;
     assert.ok(call.startsWith(`${clone}|run -m opencode/tinsel-alpha-free#max --format json`), call);
     assert.equal(board.state.tasks.get('t1')!.evidence?.kind, 'commit');
-    assert.deepEqual(readReceipts(boardDirectory(profile)).map(r => ({ tier: r.tier, usd: r.usd, tokens: r.tokens, exit: r.exit })), [{ tier: 'free', usd: 0, tokens: { input: 150, output: 10 }, exit: 0 }]);
+    assert.equal(board.state.tasks.get('t1')!.review?.verdict, 'pass');
+    assert.deepEqual(readReceipts(boardDirectory(profile)).map(r => ({ tier: r.tier, usd: r.usd, tokens: r.tokens, exit: r.exit })),
+      [{ tier: 'free', usd: 0, tokens: { input: 150, output: 10 }, exit: 0 }, { tier: 'free', usd: 0, tokens: { input: 10, output: 1 }, exit: 0 }]);
     assert.equal(swarm.opencodeLive.size, 0);
     assert.equal(readSettings(boardDirectory(profile)).opencodeConcurrency, 1);
     assert.throws(() => { set({ freeModels: 'x' }); readSettings(boardDirectory(profile)); }, /freeModels/);

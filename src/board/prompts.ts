@@ -19,8 +19,11 @@ export function workerBrief(task: Task, brief: string, headless = false) {
     'When done, call board_submit with your evidence (a commit, a file you wrote, or a no-change verdict with its reason). Empty commits are refused. tell_parent reaches the orchestrator; board_ask asks another live task\'s worker. You cannot assign work, change budgets or approve anything.'],
   ].join('\n\n');
 }
-export function reviewerBrief(task: Task, item: string) {
+export function reviewerBrief(task: Task, item: string, headless = false) {
   return [`You review one submission on the swarm board, without knowing how it was made. Do not edit anything.`, item,
     ...task.skill ? [`The method named for it is the skill ${task.skill}: check the result against that skill's Done-when, not whether it was opened.`] : [],
-    'Inspect the evidence itself (git show, read the file). Then call board_review: pass if it meets the goal, send_back with a checkable reason if not.'].join('\n\n');
+    ...headless ? [
+      'Inspect the evidence itself (git show, read the file), and actually run the task\'s checks in this clone (typecheck, tests, and any check the task or repo names; for example npm run check and npm test when present). Do not edit, commit or write anything: review only.',
+      'End your reply with exactly one last line of JSON and nothing after it: {"verdict":"pass","reason":"what you checked"} if it meets the goal, or {"verdict":"send_back","reason":"what is missing or wrong, checkable"} if not. The board parses that last line as your verdict; without it your review does not count.',
+    ] : ['Inspect the evidence itself (git show, read the file). Then call board_review: pass if it meets the goal, send_back with a checkable reason if not.']].join('\n\n');
 }

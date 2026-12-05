@@ -1,11 +1,13 @@
-/** Free opencode workers: a board task whose worker model is opencode/<id> runs as a headless `opencode run` in the task's clone.
- * Only an exact free model (id ends -free, or listed in settings.freeModels) is allowed, and only if `opencode models` lists it
- * exactly; anything else fails closed (never a paid model, never a substitute). The worker commits in its clone; the board, not the
- * worker, submits that commit when the process exits 0. Tokens come from opencode's own step_finish events; with none, no receipt
- * is invented. Free runs are recorded at $0, tier 'free'. */
+/** Free opencode workers and reviewers: a board task whose worker (or reviewer) model is opencode/<id> runs as a headless
+ * `opencode run` in the task's clone. Only an exact free model (id ends -free, or listed in settings.freeModels) is allowed, and
+ * only if `opencode models` lists it exactly; anything else fails closed (never a paid model, never a substitute). The worker
+ * commits in its clone; the board, not the worker, submits that commit when the process exits 0. A reviewer changes nothing: the
+ * board parses the verdict JSON on its last line and records it as the Pi reviewer's board_review call would. Tokens come from
+ * opencode's own step_finish events; with none, no receipt is invented. Free runs are recorded at $0, tier 'free', and every run's
+ * stdout goes to the same per-run log (appendRunLog). */
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { SwarmSettings } from './settings.ts';
 
 export const OPENCODE_PREFIX = 'opencode/';
@@ -32,6 +34,47 @@ export function parseTokens(output: string): { input: number; output: number } |
     } catch { /* not JSON: ignored */ }
   }
   return found ? t : undefined;
+}
+/** A headless reviewer's verdict: the JSON line the board asks it to end with, recorded exactly as a board_review call. */
+export interface ReviewVerdict { verdict: 'pass' | 'send_back'; reason: string }
+const verdictOf = (value: unknown): ReviewVerdict | undefined => {
+  if (!value || typeof value !== 'object') return undefined;
+  const v = value as Record<string, unknown>;
+  return (v.verdict === 'pass' || v.verdict === 'send_back') && typeof v.reason === 'string' && v.reason.trim()
+    ? { verdict: v.verdict, reason: v.reason.trim().slice(0, 8000) } : undefined;
+};
+/** The last parseable verdict in a free reviewer's output: the board looks on the last line, whether the run printed plain text or
+ * opencode's JSON events (whose text parts are joined in order first). Undefined when there is none (garbage, a verdict spelled
+ * with another word, or a verdict with no reason): the caller then treats the run as ended without a verdict. */
+export function parseReviewVerdict(output: string): ReviewVerdict | undefined {
+  const texts: string[] = [];
+  for (const line of output.split('\n')) {
+    if (!line.trimStart().startsWith('{')) continue;
+    try { const text = (JSON.parse(line) as { part?: { text?: unknown } })?.part?.text; if (typeof text === 'string') texts.push(text); } catch { /* not JSON: not an opencode event */ }
+  }
+  const fromText = (s: string): ReviewVerdict | undefined => {
+    const lines = s.split('\n');
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i].trim().replace(/^```(?:json)?\s*/i, '');
+      if (!line) continue;
+      try { const v = verdictOf(JSON.parse(line)); if (v) return v; } catch { /* not a bare JSON line: try the object inside it */ }
+      let embedded: ReviewVerdict | undefined;
+      for (const m of line.matchAll(/\{"verdict"[^{}]*\}/g)) { try { embedded = verdictOf(JSON.parse(m[0])) ?? embedded; } catch { /* keep scanning */ } }
+      if (embedded) return embedded;
+    }
+    return undefined;
+  };
+  return fromText(texts.join('')) ?? fromText(output);
+}
+/** Whether a free run's output (or its exit 429) says the free tier is unavailable: rate-limited runs fall back as the caller decides. */
+export const freeLimitHit = (output: string, code: number | null) => code === 429 || /rate[\s-]?limit|too many requests|free[^\n]{0,24}limit|limit[^\n]{0,24}free|quota exceeded|(?:http|status|error)[^\n]{0,24}\b429\b|\b429\b[^\n]{0,24}(?:rate|limit|too many)/i.test(output);
+/** The per-run stdout log shared by free workers and reviewers: <boardDir>/opencode-runs/<run>.log (run names are sanitized). */
+export const runLogPath = (boardDir: string, run: string) => join(boardDir, 'opencode-runs', `${run.replace(/[^\w.-]+/g, '_')}.log`);
+export function appendRunLog(boardDir: string, run: string, out: string): string {
+  const file = runLogPath(boardDir, run);
+  mkdirSync(dirname(file), { recursive: true });
+  appendFileSync(file, out && !out.endsWith('\n') ? `${out}\n` : out);
+  return file;
 }
 /** One finished free run, appended to the board's own file. tokens undefined: the run gave no count (shown as unknown). */
 export interface Receipt { task: string; attempt: number; model: string; tier: 'free'; usd: 0; tokens?: { input: number; output: number }; exit: number | null; at: string }
