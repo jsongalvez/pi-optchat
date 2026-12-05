@@ -25,6 +25,7 @@ import { DEFAULT_SETTINGS, type Settings } from './settings.ts';
 import { THINKING } from './profiles.ts';
 import { oneLine } from './inspector.ts';
 import { Background, backgroundTool, STARTED, type Job } from './background.ts';
+import { dispatchRefusal, fieldMapRunFile as fieldMapStage, leadPack, leadToolCall, normal, resolvePack, withPack, type GateDeps, type Pack } from './pathfinder.ts';
 
 export interface LiveRun {
   session: AgentSession; info: RunInfo; updated: number; streaming?: AgentMessage;
@@ -55,6 +56,8 @@ const STOPPED: Record<StopCause, string> = {
 const FAILED_RESUME = 'Its chat and files are kept, so tell resumes it where it stopped. After a usage or rate limit, resume once the limit resets or give the rest to another model; do not start the task over.';
 const stoppedReport = (cause: StopCause, text = '') => `${STOPPED[cause]}${text ? `\n\nIts last message before the stop:\n${text}` : ''}`;
 interface Options { parentSession?: string; usage?: UsageLedger; createSession?: typeof createAgentSession;
+  /** The skills the main session loaded, for the procedure a field-map stage is given (see pathfinder.ts). */
+  skills?: () => readonly { name: string; filePath: string }[];
   /** Names of the built-in extensions the main session loaded (see `loadedBuiltins`). */
   builtins?: () => Iterable<string>;
   /** Journals the reports a main-agent spawn has so far while its other children still run (none: the batch was delivered), so a crash cannot lose them. */
@@ -281,7 +284,11 @@ export class Children {
       const context: EffectiveContext = parentBlind ? { context: 'none', contextFrom: 'inherited' }
         : task.context ? { context: task.context === 'none' ? 'none' : 'files', contextFrom: 'task' }
         : { context: 'files', contextFrom: 'default' };
-      return { ...task, model, thinking: task.thinking ?? profile.thinking, ...memory, ...context };
+      // Pathfinder's step-3 gate: a field-map scout on unconfirmed shapes is refused before anything starts; a confirmed one is pinned its procedure.
+      const pack = resolvePack(this.skills(parentId)), refusal = dispatchRefusal(task.task, taskDirectory(cwd, task.cwd), context.context === 'none', this.gate, pack);
+      if (refusal) throw new Error(refusal);
+      const staged = context.context !== 'none' && fieldMapStage(task.task, taskDirectory(cwd, task.cwd)) ? { pack } : {};
+      return { ...task, model, thinking: task.thinking ?? profile.thinking, ...memory, ...context, ...staged };
     });
     if (this.closing) throw new Error('Profile is closing.');
     this.settling++;
@@ -319,7 +326,15 @@ export class Children {
     launch.then(done, done);
     return launch;
   }
-  private async launchBatch({ tasks, cwd, depth, parentId, connected, signal, cancelled }: { tasks: (Omit<Task, 'model' | 'thinking' | 'memory' | 'context'> & { model: Model<Api>; thinking: ModelChoice['thinking'] } & EffectiveMemory & EffectiveContext)[]; cwd: string; depth: number;
+  /** What the field-map gate reads: run records for an independent check, the profile's memory for the user's own words. */
+  readonly gate: GateDeps = { run: id => this.history.records.get(id),
+    userSaid: quote => this.memory.entries().some(e => e.kind === 'user' && normal(e.text).includes(normal(quote))) };
+  /** The skills an agent has loaded: a subagent's own session's, else the main session's. */
+  private skills(id?: string) {
+    const live = id ? this.running.get(id) : undefined;
+    return live ? live.session.resourceLoader.getSkills().skills : this.options.skills?.() ?? [];
+  }
+  private async launchBatch({ tasks, cwd, depth, parentId, connected, signal, cancelled }: { tasks: (Omit<Task, 'model' | 'thinking' | 'memory' | 'context'> & { model: Model<Api>; thinking: ModelChoice['thinking']; pack?: Pack } & EffectiveMemory & EffectiveContext)[]; cwd: string; depth: number;
     parentId?: string; connected: boolean; signal?: AbortSignal; cancelled: () => boolean }) {
     const launched: LiveRun[] = [];
     let reserved = tasks.length;
@@ -334,7 +349,7 @@ export class Children {
         // One short line without brackets, so the `[id · title]` head of its reports stays parseable and small.
         const title = oneLine(task.title ?? '').replace(/[[\]]/g, '').trim().slice(0, 128).trimEnd();
         const info: RunInfo = { id, task: task.task, ...(title ? { title } : {}), cwd: directory, model: `${task.model.provider}/${task.model.id}`, thinking: session.thinkingLevel,
-          parentSession: this.options.parentSession ?? '', parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}), memory: task.memory, memoryFrom: task.memoryFrom, context: task.context, contextFrom: task.contextFrom };
+          parentSession: this.options.parentSession ?? '', parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}), memory: task.memory, memoryFrom: task.memoryFrom, context: task.context, contextFrom: task.contextFrom, ...(task.pack ? { pack: task.pack } : {}) };
         const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
         launched.push(live); this.save(info); this.running.set(id, live);
         this.launching--; reserved--;
@@ -380,6 +395,13 @@ export class Children {
           event.systemPromptOptions.customPrompt = customPrompt; event.systemPromptOptions.sections.instructions = instructions;
           refreshContextFiles(event.systemPromptOptions);
         });
+        // A field-map scout's pinned procedure, or a lead's once its run file's shapes are confirmed: added to each call, never stored.
+        pi.on('context', (event, ctx) => {
+          const pack = this.running.get(id)?.info.pack ?? this.history.records.get(id)?.pack ?? leadPack(ctx.sessionManager.getEntries(), this.gate);
+          return pack ? { messages: withPack(event.messages, pack) } : undefined;
+        });
+        pi.on('tool_call', (event, ctx) => leadToolCall(event.toolName, event.input as Record<string, unknown>, directory, this.gate, ctx.sessionManager.getEntries(),
+          () => resolvePack(this.skills(id)), (type, data) => pi.appendEntry(type, data)));
         pi.on('before_provider_request', async (event, ctx) => {
           // Set by launch for a sibling's first request; a stop or an interrupt aborts the request, which ends the wait.
           const live = this.running.get(id), primed = live?.primed;

@@ -45,6 +45,8 @@ export interface RunInfo {
   cutOff?: boolean;
   /** `from` is missing on runs saved before senders were recorded. `sent`: what Pi queued, when it rewrote `text` (a `/skill:` line becomes the skill itself). */
   guidance: Guidance[];
+  /** A Pathfinder field-map scout's procedure, pinned at dispatch (text and hash), so a resume gets the same copy (see pathfinder.ts). */
+  pack?: { name: string; source: string; sha: string; text: string };
 }
 export type Guidance = { text: string; date: number; state: 'queued' | 'delivered' | 'undelivered'; from?: 'user' | 'manager'; sent?: string };
 function isRun(value: unknown): value is RunInfo {

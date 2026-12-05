@@ -22,6 +22,7 @@ import { memoryTools } from './tools.ts';
 import { result, searchTool } from './core/tools.ts';
 import { Children, loadedBuiltins, modelsTool, refreshContextFiles, TASKS } from './agents.ts';
 import { backgroundTool } from './background.ts';
+import { leadPack, leadToolCall, resolvePack, withPack } from './pathfinder.ts';
 import { isActiveRun, type RunInfo } from './runs.ts';
 import { exportBrowser } from './browser.ts';
 import { Inbox } from './inbox.ts';
@@ -88,6 +89,8 @@ export default function optchat(pi: ExtensionAPI) {
   let keep = 0;
   let view: string | undefined;
   let prompt = '';
+  /** The skills the main session loaded, for the procedure a Pathfinder field-map stage is given (pathfinder.ts). */
+  let skills: readonly { name: string; filePath: string }[] = [];
   let runStarted = false;
   /** The run was started by a custom message (`sendMessage` with `triggerTurn` while idle): its first message is that input, shown or hidden. */
   let wake = false;
@@ -306,7 +309,7 @@ export default function optchat(pi: ExtensionAPI) {
       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
       if (recovered) ctx.ui.notify(`Recovered ${recovered} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
       const children = new Children(memory, ctx.modelRegistry, () => config.subagent, loaded => profileRules(dir, config.project, loaded),
-        deliverReport, text => ctx.ui.notify(text, 'error'), dir, { parentSession: sessionId, usage, builtins: () => loadedBuiltins(pi), settings: () => config, hold: holdReports,
+        deliverReport, text => ctx.ui.notify(text, 'error'), dir, { parentSession: sessionId, usage, builtins: () => loadedBuiltins(pi), settings: () => config, hold: holdReports, skills: () => skills,
           summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, message => usage.compression(message, 'compactor', sessionId)) });
       const loggedReports = new Set(memory.root.map(e => e.receipt));
       // Reports a crash held back with their unfinished siblings are delivered now, as they are.
@@ -496,6 +499,7 @@ export default function optchat(pi: ExtensionAPI) {
     if (!active) return; // Plain Pi run: leave Pi's own prompt untouched.
     const a = active;
     flush(); run = []; announced.clear(); logged = 0; keep = 0; view = undefined; runStarted = true; wake = event.messageType === 'custom';
+    skills = event.systemPromptOptions.skills;
     previous = a.config.previousExchange ? previousExchange(ctx.sessionManager.getBranch(), a.config.previousExchangeKB * 1000) : [];
     pi.appendEntry(RUN_BOUNDARY, { state: 'start' });
     await drainAgy(ctx);
@@ -604,7 +608,9 @@ export default function optchat(pi: ExtensionAPI) {
         ctx.ui.notify(`OptChat moved ${Math.round(size / 4000)}k tokens of this turn into memory (${((Date.now() - began) / 1000).toFixed(1)}s).`, 'info');
       }
       // Built on every call, unlike the view, so it is never out of date; it goes last, after everything cached.
-      return { messages: buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, prompt, previous, atWork(a.children.working)) };
+      // A Pathfinder run file whose shapes this lead confirmed: its pinned field-map procedure, built per call like the status line.
+      return { messages: withPack(buildContext(event.messages, refreshedRun(run, keep, TURN_REFRESHED), view, prompt, previous, atWork(a.children.working)),
+        leadPack(ctx.sessionManager.getEntries(), a.children.gate)) };
     } catch (error) {
       // Pi catches extension errors. Explicitly abort so it cannot fall back to old context.
       ctx.abort();
@@ -613,6 +619,9 @@ export default function optchat(pi: ExtensionAPI) {
       return { messages: [{ role: 'system', content: 'OptChat context unavailable. Stop.', timestamp: 0 }] };
     }
   });
+  // Pathfinder's step-3 gate on the lead's own advance: starting the run file's Fields section needs its current shapes confirmed.
+  pi.on('tool_call', (event, ctx) => active && !rpcWindow ? leadToolCall(event.toolName, event.input as Record<string, unknown>, ctx.cwd, active.children.gate,
+    ctx.sessionManager.getEntries(), () => resolvePack(skills), (type, data) => pi.appendEntry(type, data)) : undefined);
   pi.on('before_provider_request', (event, ctx) => ctx.model?.api === 'anthropic-messages' ? cachePayload(event.payload, { ttl: active?.config.cacheTtl ? '1h' : undefined }) : event.payload);
   pi.on('cache_warming_decision', () => ({ action: 'stop' }));
   pi.on('session_before_compact', (_event, ctx) => {
