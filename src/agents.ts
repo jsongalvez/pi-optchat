@@ -25,7 +25,7 @@ import { DEFAULT_SETTINGS, type Settings } from './settings.ts';
 import { THINKING } from './profiles.ts';
 import { oneLine } from './inspector.ts';
 import { Background, backgroundTool, STARTED, type Job } from './background.ts';
-import { dispatchRefusal, fieldMapRunFile as fieldMapStage, leadPack, leadToolCall, normal, resolvePack, withPack, type GateDeps, type Pack } from './pathfinder.ts';
+import { dispatchRefusal, fieldMapRunFile as fieldMapStage, leadPack, leadToolCall, normal, resolvePack, ShellGate, withPack, type GateDeps, type Pack } from './pathfinder.ts';
 
 export interface LiveRun {
   session: AgentSession; info: RunInfo; updated: number; streaming?: AgentMessage;
@@ -401,8 +401,12 @@ export class Children {
           const pack = this.running.get(id)?.info.pack ?? this.history.records.get(id)?.pack ?? leadPack(ctx.sessionManager.getEntries(), this.gate);
           return pack ? { messages: withPack(event.messages, pack) } : undefined;
         });
-        pi.on('tool_call', (event, ctx) => leadToolCall(event.toolName, event.input as Record<string, unknown>, directory, this.gate, ctx.sessionManager.getEntries(),
+        // Shell writes (bash, background) get the same gate: refused before when visible, put back after otherwise (ShellGate).
+        const shell = new ShellGate();
+        pi.on('tool_call', (event, ctx) => shell.call(event.toolCallId, event.toolName, event.input as Record<string, unknown>, directory, this.gate, ctx.sessionManager.getEntries())
+          ?? leadToolCall(event.toolName, event.input as Record<string, unknown>, directory, this.gate, ctx.sessionManager.getEntries(),
           () => this.settings.pinnedSkills ? resolvePack(this.skills(id)) : 'off', (type, data) => pi.appendEntry(type, data)));
+        pi.on('tool_result', event => shell.result(event.toolCallId, event.content));
         pi.on('before_provider_request', async (event, ctx) => {
           // Set by launch for a sibling's first request; a stop or an interrupt aborts the request, which ends the wait.
           const live = this.running.get(id), primed = live?.primed;

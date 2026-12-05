@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import type { ImageContent, TextContent } from '@earendil-works/pi-ai';
 import type { RunInfo } from './run-record.ts';
 
 // The Pathfinder skill's step-3 gate, held in code: a field-map stage (a scout brief naming the run file and field-map, or the lead
@@ -146,6 +147,51 @@ export function leadToolCall(toolName: string, input: Record<string, unknown>, c
   if (!reason && !pinned) return { block: true, reason: `Refused: the shapes are confirmed but the ${PACK_SKILL} procedure is not loaded in this Pi, so the next stage could not be given it.` };
   if (last?.path !== after.path || (pinned && !last.pack)) append(STATE, { path: after.path, ...(pinned ? { pack: pinned } : {}) });
   return undefined;
+}
+
+// The same gate for shell writes (bash, and background's command), in two layers, because a shell command's effect can't be read
+// from its text: (1) before it runs, a command whose text holds a Fields heading and names an unconfirmed run file (or the one this
+// session already works on) is refused; (2) after a bash command, each such run file that newly has a Fields section on unconfirmed
+// shapes is put back as it was and the result is marked refused. Gap: a run file the command reaches by a path it does not spell out
+// (built in a variable, found by a glob) and that this session has not touched before is not checked; background is checked before only.
+const SHELL_FIELDS = /#{1,2}[ \t]*[^\n#]*?(?:field|analog)/i, SHELL_TOOLS = new Set(['bash', 'background']);
+type Snapshot = { path: string; before: string | undefined; deps: GateDeps };
+/** Run files a shell command may write: each spelled-out pathfinder.md, read from the cwd and from each `cd` in it, and this session's run file. */
+function shellRunFiles(command: string, cwd: string, entries: readonly Entry[]) {
+  const dirs = [cwd, ...[...command.matchAll(/\bcd\s+["']?([^\s;&|"')]+)/g)].map(m => expand(m[1], cwd))];
+  const paths = new Set([...command.matchAll(RUN_FILE)].flatMap(m => /^(?:~\/|\/)/.test(m[0]) ? [expand(m[0], cwd)] : dirs.map(d => expand(m[0], d))));
+  const state = leadState(entries)?.path;
+  if (state) paths.add(state);
+  return [...paths];
+}
+const read = (path: string) => { try { return readFileSync(path, 'utf8'); } catch { return undefined; } };
+export class ShellGate {
+  private pending = new Map<string, Snapshot[]>();
+  /** tool_call: refuse a shell command that visibly starts an unconfirmed Fields section; remember the run files it may write. */
+  call(toolCallId: string, toolName: string, input: Record<string, unknown>, cwd: string, deps: GateDeps, entries: readonly Entry[]) {
+    if (!SHELL_TOOLS.has(toolName) || typeof input.command !== 'string') return undefined;
+    const command = input.command, at = typeof input.cwd === 'string' ? expand(input.cwd, cwd) : cwd;
+    const open = shellRunFiles(command, at, entries).map(path => ({ path, before: read(path), deps })).filter(s => !parseRunFile(s.before ?? '').fields);
+    if (SHELL_FIELDS.test(command) && !/shape confirmed/i.test(command)) for (const s of open) {
+      const reason = s.before === undefined ? undefined : unconfirmed(parseRunFile(s.before), deps);
+      if (reason) return { block: true, reason: `Refused: this command writes a Fields heading while ${s.path} has no Fields section and its shapes are not confirmed. Record the confirmation first, in its own step. ${reason}` };
+    }
+    if (toolName === 'bash' && open.length) this.pending.set(toolCallId, open);
+    return undefined;
+  }
+  /** tool_result: a run file the command left with a new Fields section on unconfirmed shapes is put back, and the result says so. */
+  result(toolCallId: string, content: readonly (TextContent | ImageContent)[]) {
+    const open = this.pending.get(toolCallId);
+    this.pending.delete(toolCallId);
+    const undone = (open ?? []).flatMap(s => {
+      const now = read(s.path), file = parseRunFile(now ?? '');
+      const reason = file.fields ? unconfirmed(file, s.deps) : undefined;
+      if (!reason) return [];
+      if (s.before === undefined) rmSync(s.path, { force: true }); else writeFileSync(s.path, s.before);
+      return [`Refused: this command started the Fields (field-map) stage of ${s.path} before its shapes were confirmed, so the file was put back as it was before the command. ${reason}`];
+    });
+    return undone.length ? { content: [...content, { type: 'text' as const, text: undone.join('\n') }], isError: true } : undefined;
+  }
 }
 function leadState(entries: readonly Entry[]): { path: string; pack?: Pack } | undefined {
   const last = entries.findLast(e => e.type === 'custom' && e.customType === STATE)?.data as { path?: unknown; pack?: Pack } | undefined;

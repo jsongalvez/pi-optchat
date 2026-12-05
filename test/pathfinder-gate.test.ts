@@ -7,7 +7,7 @@ import { createAssistantMessageEventStream, type AssistantMessage, type Context 
 import { createAgentSession, ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { Children } from '../src/agents.ts';
 import { Memory } from '../src/memory.ts';
-import { leadPack, leadToolCall, PACK_MARK, parseRunFile, shapesHash, unconfirmed } from '../src/pathfinder.ts';
+import { leadPack, leadToolCall, PACK_MARK, parseRunFile, shapesHash, ShellGate, unconfirmed } from '../src/pathfinder.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { textContent } from '../src/transcript.ts';
 import { removeDir } from './support.ts';
@@ -204,5 +204,42 @@ test('lead side: confirmation pins the procedure until step 5; owner confirmatio
     writeFileSync(path, `${confirmed}\n## First principle\n\none\n`);
     assert.equal(leadPack(entries, deps), undefined, 'gone once step 5 starts');
     assert.equal(leadToolCall('write', { path: join(dir, 'notes.md'), content: '## Fields' }, dir, deps, entries, () => undefined, append), undefined, 'other files untouched');
+  } finally { removeDir(dir); }
+});
+
+// Protects quota: in the 2026-12-05 skills pilot every lead (9/9) wrote its run file through bash, past the write/edit gate. A shell
+// command that visibly writes a Fields heading is refused before it runs; one that hides it is undone after, and told so.
+test("Pathfinder gate on the lead's shell writes: a visible Fields heading is refused before the command runs, a hidden one is put back after", async () => {
+  for (const [command, refusal] of [
+    [(path: string) => `printf '\\n## Fields\\n\\n| shape | family |\\n' >> ${path}`, /Refused: this command writes a Fields heading/],
+    [() => `H='#'; printf "\\n$H$H Fie""lds\\n\\nrow\\n" >> pathfinder.md`, /put back as it was before the command/],
+  ] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'optchat-pathfinder-bash-'));
+    const path = runFile(dir), before = readFileSync(path, 'utf8');
+    const { make } = await setup(dir, () => [], { name: 'bash', arguments: { command: command(path) } });
+    const children = make(), cwd = join(dir, 'work');
+    try {
+      const [lead] = await children.spawn([{ task: 'lead: continue the pathfind', cwd }], cwd);
+      await until(() => !children.active);
+      assert.equal(readFileSync(path, 'utf8'), before, 'the run file has no Fields section after the command');
+      const result = children.retained(lead).find(m => m.role === 'toolResult');
+      assert.ok(result && result.role === 'toolResult' && result.isError && refusal.test(textContent(result.content)), command(path));
+    } finally { await children.close(); removeDir(dir); }
+  }
+});
+
+test('shell gate: background and cd paths are checked; once the shapes are confirmed a shell Fields write stands', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'optchat-pathfinder-shell-'));
+  try {
+    const path = runFile(dir), work = join(dir, 'work'), shell = new ShellGate();
+    const deps = { run: () => undefined, userSaid: (q: string) => q === 'yes' };
+    assert.equal(shell.call('b1', 'background', { command: "echo '## Fields' >> pathfinder.md", cwd: work }, dir, deps, [])?.block, true, 'background, before it runs');
+    assert.equal(shell.call('c1', 'bash', { command: `cd ${work} && echo '## Fields' >> pathfinder.md` }, dir, deps, [])?.block, true, 'a run file reached through cd');
+    const confirmed = readFileSync(path, 'utf8').replace('Sub-problems', `Shape confirmed: owner "yes" shapes ${shapesHash(SHAPES.map(s => `- ${s}`))}\n\nSub-problems`);
+    writeFileSync(path, confirmed);
+    assert.equal(shell.call('ok', 'bash', { command: `echo '## Fields' >> ${path}` }, dir, deps, []), undefined);
+    writeFileSync(path, `${confirmed}\n## Fields\n`);
+    assert.equal(shell.result('ok', []), undefined);
+    assert.ok(readFileSync(path, 'utf8').includes('## Fields'), 'kept');
   } finally { removeDir(dir); }
 });

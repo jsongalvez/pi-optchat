@@ -22,7 +22,7 @@ import { memoryTools } from './tools.ts';
 import { result, searchTool } from './core/tools.ts';
 import { Children, loadedBuiltins, modelsTool, refreshContextFiles, TASKS } from './agents.ts';
 import { backgroundTool } from './background.ts';
-import { leadPack, leadToolCall, resolvePack, withPack } from './pathfinder.ts';
+import { leadPack, leadToolCall, resolvePack, ShellGate, withPack } from './pathfinder.ts';
 import { isActiveRun, type RunInfo } from './runs.ts';
 import { exportBrowser } from './browser.ts';
 import { Inbox } from './inbox.ts';
@@ -620,8 +620,15 @@ export default function optchat(pi: ExtensionAPI) {
     }
   });
   // Pathfinder's step-3 gate on the lead's own advance: starting the run file's Fields section needs its current shapes confirmed.
-  pi.on('tool_call', (event, ctx) => active && !rpcWindow ? leadToolCall(event.toolName, event.input as Record<string, unknown>, ctx.cwd, active.children.gate,
-    ctx.sessionManager.getEntries(), () => active?.config.pinnedSkills === false ? 'off' : resolvePack(skills), (type, data) => pi.appendEntry(type, data)) : undefined);
+  // Shell writes (bash, background) get the same gate: refused before when visible, put back after otherwise (ShellGate).
+  const shell = new ShellGate();
+  pi.on('tool_call', (event, ctx) => {
+    if (!active || rpcWindow) return undefined;
+    const gate = active.children.gate, input = event.input as Record<string, unknown>;
+    return shell.call(event.toolCallId, event.toolName, input, ctx.cwd, gate, ctx.sessionManager.getEntries()) ?? leadToolCall(event.toolName, input, ctx.cwd, gate,
+      ctx.sessionManager.getEntries(), () => active?.config.pinnedSkills === false ? 'off' : resolvePack(skills), (type, data) => pi.appendEntry(type, data));
+  });
+  pi.on('tool_result', event => shell.result(event.toolCallId, event.content));
   pi.on('before_provider_request', (event, ctx) => ctx.model?.api === 'anthropic-messages' ? cachePayload(event.payload, { ttl: active?.config.cacheTtl ? '1h' : undefined }) : event.payload);
   pi.on('cache_warming_decision', () => ({ action: 'stop' }));
   pi.on('session_before_compact', (_event, ctx) => {
