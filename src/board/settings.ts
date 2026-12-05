@@ -10,6 +10,8 @@ import type { RepoCommands } from './workspace.ts';
 export interface SwarmSettings {
   /** The relay's model as provider/id, with its thinking level. Unset: the newest Anthropic Opus logged in, at medium. */
   relay?: { model: string; thinking: string };
+  /** The model for a worker or reviewer whose task sets none (provider/id with thinking). Unset: anthropic/claude-sonnet-5-5, medium. */
+  worker?: { model: string; thinking: string }; reviewer?: { model: string; thinking: string };
   /** Normalized public API dollars the whole swarm may spend; a task's own cap_usd applies on top. Unset: no swarm cap. */
   capUsd?: number;
   /** Minutes without observed progress before an attempt is marked silent, and before a silent one is fenced. */
@@ -40,11 +42,21 @@ export function readSettings(boardDir: string): SwarmSettings {
   const saved: unknown = JSON.parse(readFileSync(file, 'utf8'));
   if (!record(saved)) throw new Error(`${file} is not a JSON object.`);
   for (const [k, v] of Object.entries(saved)) {
-    const expected = k === 'relay' || k === 'repos' || k === 'quotaServices' ? 'object' : k === 'capUsd' || k === 'reserveUsd' ? 'number' : k === 'quotaCommand' ? 'string' : k in DEFAULTS ? typeof (DEFAULTS as unknown as Record<string, unknown>)[k] : undefined;
+    const expected = k === 'relay' || k === 'worker' || k === 'reviewer' || k === 'repos' || k === 'quotaServices' ? 'object' : k === 'capUsd' || k === 'reserveUsd' ? 'number' : k === 'quotaCommand' ? 'string' : k in DEFAULTS ? typeof (DEFAULTS as unknown as Record<string, unknown>)[k] : undefined;
     if (!expected) throw new Error(`${file}: unknown setting ${k}.`);
     if (typeof v !== expected || v === null) throw new Error(`${file}: ${k} must be a ${expected}.`);
   }
   return { ...DEFAULTS, ...saved } as SwarmSettings;
+}
+
+export const ROLE_DEFAULT = { model: 'anthropic/claude-sonnet-5-5', thinking: 'medium' };
+/** The model a worker or reviewer runs: what the run or task sets, else the settings' worker/reviewer, else Sonnet; never the profile's
+ * subagent default. Thinking comes from the same source as the model, except that a thinking set alone keeps the default model. */
+export function roleChoice(boardDir: string, role: 'worker' | 'reviewer', ...sets: ({ model?: string; thinking?: string } | undefined)[]): { model: string; thinking?: string } {
+  const model = sets.find(s => s?.model), thinking = sets.find(s => s?.thinking)?.thinking;
+  if (model) return { model: model.model!, thinking: model.thinking ?? thinking };
+  const base = readSettings(boardDir)[role] ?? ROLE_DEFAULT;
+  return { model: base.model, thinking: thinking ?? base.thinking };
 }
 
 /** Sets the relay's model in settings.json, keeping every other key; creates the file if missing. A damaged file is refused, not overwritten. */

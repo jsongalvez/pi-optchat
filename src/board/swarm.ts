@@ -19,7 +19,7 @@ import { projection, statusText } from './status.ts';
 import { leadTool, relayTool, reviewerTools, workerTools } from './tools.ts';
 import type { Delivery, Task } from './types.ts';
 import { RELAY_RULES, reviewerBrief, workerBrief } from './prompts.ts';
-import { readSettings } from './settings.ts';
+import { readSettings, roleChoice } from './settings.ts';
 import { COVERAGE, gatedRuntime, providerOf, Spend, type Block } from './spend.ts';
 import { Watchdog } from './watchdog.ts';
 import type { UsageEntry } from '../usage.ts';
@@ -74,7 +74,8 @@ export class Swarm {
   /** Why a new run may not start now (disk, its own model's quota, caps); undefined when it may. 'model' is the run's provider/id
    * when the caller already chose it; else the role's model on the task (or the relay's), else the profile's subagent model. */
   admit(task: Task | undefined, role: BoardBinding['role'], model?: string): Block | undefined {
-    model ??= role === 'orchestrator' ? this.deps.relayModel().model : role === 'reviewer' ? task?.reviewer.model : task?.worker.model;
+    if (role !== 'orchestrator') model = roleChoice(this.dir, role, { model }, task?.[role]).model;
+    else model ??= this.deps.relayModel().model;
     return this.spend?.check(task, { starting: true, provider: model ? providerOf(model) : this.deps.subagentProvider?.() });
   }
   get relayBusy() { return this.relayRun !== undefined; }
@@ -181,10 +182,10 @@ export class Swarm {
     const n = task.attempts.length + 1;
     const space = task.repo ? this.deps.workspace!.prepare(task, n) : undefined;
     board.do('orchestrator', { type: 'claim', task: id, ...space ?? {} });
-    const model = run.model ?? task.worker.model, thinking = (run.thinking ?? task.worker.thinking) as RunTask['thinking'];
+    const { model, thinking } = roleChoice(this.dir, 'worker', run, task.worker) as { model: string; thinking?: RunTask['thinking'] };
     try {
       const runId = await this.deps.children().spawnBound({ task: workerBrief(board.state.tasks.get(id)!, brief), title: `${id}#${n}`, cwd: space?.clone ?? this.deps.cwd(),
-        memory: 'none', ...model ? { model } : {}, ...thinking ? { thinking } : {} }, space?.clone ?? this.deps.cwd(), { role: 'worker', task: id, attempt: n });
+        memory: 'none', model, ...thinking ? { thinking } : {} }, space?.clone ?? this.deps.cwd(), { role: 'worker', task: id, attempt: n });
       board.do('system', { type: 'bind', task: id, attempt: n, run: runId });
       return `Started ${id}#${n} as run ${runId}.`;
     } catch (error) {
@@ -198,9 +199,9 @@ export class Swarm {
     const blocked = this.admit(task, 'reviewer');
     if (blocked) throw new Error(`reviewer held: ${blocked.note}`);
     const e = task.evidence, cwd = e?.kind === 'commit' ? e.repo : attempt.clone ?? this.deps.cwd();
-    const { model, thinking } = task.reviewer;
+    const { model, thinking } = roleChoice(this.dir, 'reviewer', task.reviewer);
     await this.deps.children().spawnBound({ task: reviewerBrief(task, d.text), title: `review ${task.id}#${attempt.n}`, cwd, memory: 'none', context: task.reviewer.context ?? 'none',
-      ...model ? { model } : {}, ...thinking ? { thinking: thinking as RunTask['thinking'] } : {} }, cwd, { role: 'reviewer', task: task.id, attempt: attempt.n, delivery: d.id });
+      model, ...thinking ? { thinking: thinking as RunTask['thinking'] } : {} }, cwd, { role: 'reviewer', task: task.id, attempt: attempt.n, delivery: d.id });
   }
   integrate(id: string): Promise<string> | string {
     if (!this.deps.workspace) throw new BoardRefusal('Integration needs worker clones, which this Pi has not set up.');

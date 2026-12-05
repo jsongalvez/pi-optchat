@@ -12,6 +12,7 @@ import { Children } from '../src/agents.ts';
 import { Memory } from '../src/memory.ts';
 import { UsageLedger, emptyUsage } from '../src/usage.ts';
 import { textContent } from '../src/transcript.ts';
+import { roleChoice } from '../src/board/settings.ts';
 import { Swarm } from '../src/board/swarm.ts';
 import { boardDirectory } from '../src/board/board.ts';
 
@@ -22,10 +23,12 @@ const until = async (what: string, condition: () => boolean, ms = 20000) => {
 };
 const model = { id: 'child', name: 'child', reasoning: false, input: ['text' as const], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 };
 
+const TEST_MODEL = { model: 'optchat-test/child', thinking: 'off' };
+
 async function setup(settings: object, costPerRequest = 0) {
   const dir = mkdtempSync(join(tmpdir(), 'swarm-limit-')), profile = join(dir, 'profile');
   mkdirSync(boardDirectory(profile), { recursive: true });
-  writeFileSync(join(boardDirectory(profile), 'settings.json'), JSON.stringify({ minFreeGb: 0, cloneRoot: dir, ...settings }));
+  writeFileSync(join(boardDirectory(profile), 'settings.json'), JSON.stringify({ minFreeGb: 0, cloneRoot: dir, worker: TEST_MODEL, reviewer: TEST_MODEL, ...settings }));
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   const requests: string[] = [];
   runtime.registerProvider('optchat-test', { baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions', models: [model],
@@ -78,4 +81,17 @@ test('a worker that reaches its task cap is stopped before its next request, and
   assert.equal(board.state.tasks.get('t1')!.blocked?.reason, 'spend_cap');
   assert.equal(swarm.view().tasks.find(t => t.id === 't1')?.cost?.usd, 2, 'the spend that tripped the cap is on the board');
   await children.close(); await swarm.close(); await memory.close();
+});
+
+test('a task with no model gets the settings default (Sonnet when unset), never the profile subagent model; explicit choices win', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'swarm-role-')), board = boardDirectory(dir);
+  mkdirSync(board, { recursive: true });
+  assert.deepEqual(roleChoice(board, 'worker', {}, {}), { model: 'anthropic/claude-sonnet-5-5', thinking: 'medium' }, 'no settings file');
+  assert.deepEqual(roleChoice(board, 'reviewer', undefined, {}), { model: 'anthropic/claude-sonnet-5-5', thinking: 'medium' });
+  writeFileSync(join(board, 'settings.json'), JSON.stringify({ worker: { model: 'opencode-go/x', thinking: 'low' } }));
+  assert.deepEqual(roleChoice(board, 'worker', {}, {}), { model: 'opencode-go/x', thinking: 'low' }, 'configured worker default');
+  assert.equal(roleChoice(board, 'reviewer', {}).model, 'anthropic/claude-sonnet-5-5', 'reviewer unaffected by worker key');
+  assert.deepEqual(roleChoice(board, 'worker', { model: 'anthropic/claude-opus-5' }, { model: 'a/b' }), { model: 'anthropic/claude-opus-5', thinking: undefined }, 'start choice beats task and settings');
+  assert.deepEqual(roleChoice(board, 'reviewer', { model: 'anthropic/claude-opus-5', thinking: 'high' }), { model: 'anthropic/claude-opus-5', thinking: 'high' }, 'task reviewer override');
+  assert.deepEqual(roleChoice(board, 'worker', { thinking: 'high' }), { model: 'opencode-go/x', thinking: 'high' }, 'thinking alone keeps the default model');
 });

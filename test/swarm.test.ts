@@ -3,7 +3,7 @@
 // dependency is accepted; the lead receives no worker result, only the finished-authorization note; the relay keeps its own memory.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage, type Context } from '@earendil-works/pi-ai';
@@ -12,6 +12,7 @@ import { Children } from '../src/agents.ts';
 import { Memory } from '../src/memory.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { textContent } from '../src/transcript.ts';
+import { boardDirectory } from '../src/board/board.ts';
 import { Swarm } from '../src/board/swarm.ts';
 import { leadTool } from '../src/board/tools.ts';
 
@@ -41,6 +42,8 @@ function respond(context: Context, artifact: string): AssistantMessage['content'
 async function setup(failRelay = 0, { hold = false, at }: { hold?: boolean; at?: string } = {}) {
   const dir = at ?? mkdtempSync(join(tmpdir(), 'swarm-')), artifact = join(dir, 'report.md');
   writeFileSync(artifact, '# Findings\n');
+  mkdirSync(boardDirectory(join(dir, 'profile')), { recursive: true });
+  writeFileSync(join(boardDirectory(join(dir, 'profile')), 'settings.json'), JSON.stringify({ worker: { model: 'optchat-test/child', thinking: 'off' }, reviewer: { model: 'optchat-test/child', thinking: 'off' } }));
   const runtime = await ModelRuntime.create({ authPath: join(dir, 'auth.json'), modelsPath: null, modelsStorePath: join(dir, 'models-cache.json'), refreshOnCreate: false });
   const roles: string[] = [];
   runtime.registerProvider('optchat-test', { baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions', models: [model],
