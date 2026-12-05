@@ -4,6 +4,7 @@ import { Type } from 'typebox';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { result } from '../core/tools.ts';
 import { BoardRefusal } from './board.ts';
+import { resolveDestination } from './destination.ts';
 import { buildEvidence, type Claim } from './evidence.ts';
 import { current, reviewerActor, workerActor } from './reduce.ts';
 import { OPERATIONS, type Operation } from './types.ts';
@@ -33,8 +34,16 @@ const TASK_FIELDS = {
   reviewer_model: opt(Type.String()), reviewer_thinking: opt(Type.String()),
   cap_usd: opt(Type.Number({ description: 'Spend cap for this task in normalized public API dollars.' })),
 };
-const taskSpec = (a: Record<string, any>, auth: string) => ({ id: a.task, auth, title: a.title, goal: a.goal, deps: list(a.deps), owned: list(a.owned), derived: list(a.derived),
-  ...a.repo ? { repo: { path: a.repo, branch: a.branch || 'main', ...a.remote ? { remote: a.remote } : {} } } : {}, ...a.skill ? { skill: a.skill } : {},
+/** A push-bound task (its authorization allows push) gets its destination filled from the repository's tracked upstream, or is refused
+ * before anything is recorded; other repository tasks keep the old branch default. */
+const repoSpec = (swarm: Swarm, a: Record<string, any>, auth: string) => {
+  if (!a.repo) return {};
+  const pushes = swarm.open().state.auths.get(auth)?.operations.includes('push');
+  if (pushes) return { repo: resolveDestination({ path: a.repo, branch: a.branch, remote: a.remote }) };
+  return { repo: { path: a.repo, branch: a.branch || 'main', ...a.remote ? { remote: a.remote } : {} } };
+};
+const taskSpec = (swarm: Swarm, a: Record<string, any>, auth: string) => ({ id: a.task, auth, title: a.title, goal: a.goal, deps: list(a.deps), owned: list(a.owned), derived: list(a.derived),
+  ...repoSpec(swarm, a, auth), ...a.skill ? { skill: a.skill } : {},
   worker: { ...a.worker_model ? { model: a.worker_model } : {}, ...a.worker_thinking ? { thinking: a.worker_thinking } : {} },
   reviewer: { ...a.reviewer_model ? { model: a.reviewer_model } : {}, ...a.reviewer_thinking ? { thinking: a.reviewer_thinking } : {} },
   ...a.cap_usd !== undefined ? { capUsd: a.cap_usd } : {} });
@@ -60,7 +69,7 @@ export const leadTool = (get: () => Swarm) => tool({ name: 'swarm', label: 'Swar
         return `Recorded authorization ${id}.`;
       }
       case 'task': { const held = swarm.ownerRefusal(['task'], a.auth); if (held) throw new BoardRefusal(held); }
-        board.do('lead', { type: 'create', task: taskSpec(a, a.auth) }); swarm.kick(); return `Task ${a.task} is on the board; the orchestrator takes it from here.`;
+        board.do('lead', { type: 'create', task: taskSpec(swarm, a, a.auth) }); swarm.kick(); return `Task ${a.task} is on the board; the orchestrator takes it from here.`;
       case 'accept': board.do('lead', { type: 'accept', task: a.task }); swarm.kick(); return `${a.task} accepted.`;
       case 'send_back': board.do('lead', { type: 'send_back', task: a.task, reason: a.reason }); return `${a.task} sent back.`;
       case 'cancel': board.do('lead', { type: 'cancel', task: a.task, reason: a.reason }); swarm.kick(); return `${a.task} cancelled.`;
@@ -91,7 +100,7 @@ export const relayTool = (swarm: Swarm) => tool({ name: 'board', label: 'Swarm b
       case 'todo': board.do('orchestrator', { type: 'todo', text: a.text, task: a.task }); return 'Added to the owner\'s to-dos.';
       case 'unblock': board.do('orchestrator', { type: 'unblock', task: a.task }); return `${a.task} unblocked.`;
       case 'create': { const held = swarm.ownerRefusal(['task'], a.auth); if (held) throw new BoardRefusal(held); }
-        board.do('orchestrator', { type: 'create', task: taskSpec(a, a.auth) }); return `Task ${a.task} created.`;
+        board.do('orchestrator', { type: 'create', task: taskSpec(swarm, a, a.auth) }); return `Task ${a.task} created.`;
       case 'integrate': return swarm.integrate(a.task);
     }
     throw new BoardRefusal(`Unknown action ${a.action}.`);

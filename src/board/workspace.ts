@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, rmSync, statfsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { BoardRefusal, type Board } from './board.ts';
 import { git, outOfScope, tryGit } from './evidence.ts';
+import { repoPath, resolveDestination } from './destination.ts';
 import { Serial } from './inbox.ts';
 import type { Task } from './types.ts';
 
@@ -34,7 +35,7 @@ export class Workspaces {
   constructor(private readonly board: () => Board, private readonly options: WorkspaceOptions) {}
   private source(task: Task) {
     if (!task.repo) throw new BoardRefusal(`Task ${task.id} has no repository.`);
-    const path = resolve(task.repo.path.replace(/^~(?=$|\/)/, process.env.HOME ?? '~'));
+    const path = repoPath(task.repo.path);
     if (!tryGit(path, 'rev-parse', '--git-dir')) throw new BoardRefusal(`${path} is not a git repository.`);
     return path;
   }
@@ -71,8 +72,9 @@ export class Workspaces {
     if (!board.state.auths.get(now.auth)?.operations.includes('push')) throw new BoardRefusal(`Authorization ${now.auth} does not allow pushing; escalate to the lead.`);
     const e = now.evidence, attempt = now.attempts.at(-1);
     if (e?.kind !== 'commit') throw new BoardRefusal(`${task.id} has no commit to land.`);
-    const source = this.source(now), { branch, remote } = now.repo!;
-    if (!remote) throw new BoardRefusal(`${task.id}'s repository names no remote to push to.`);
+    const source = this.source(now);
+    // A task recorded without a destination gets it from the repository's tracked upstream, the way creation does; none: refused.
+    const { branch, remote } = now.repo!.remote ? { branch: now.repo!.branch, remote: now.repo!.remote } : resolveDestination(now.repo!);
     const url = tryGit(source, 'remote', 'get-url', '--push', remote);
     if (!url) throw new BoardRefusal(`${source} has no remote ${remote}.`);
     this.roomCheck();
@@ -83,6 +85,12 @@ export class Workspaces {
       const target = git(dir, 'rev-parse', 'HEAD');
       if (tryGit(dir, 'fetch', '-q', e.repo, e.sha) === undefined || tryGit(dir, 'cat-file', '-e', `${e.sha}^{commit}`) === undefined)
         this.block(now, `could not fetch ${e.sha} from ${e.repo}.`);
+      // The reviewed commit is already in the destination: record it as landed; no merge, no push, no empty landing.
+      if (tryGit(dir, 'merge-base', '--is-ancestor', e.sha, target) !== undefined) {
+        board.do('system', { type: 'landed', task: task.id, sha: e.sha });
+        if (attempt?.clone?.startsWith(this.options.root)) rmSync(attempt.clone, { recursive: true, force: true });
+        return `${task.id} was already on ${remote}/${branch}: recorded as landed at ${e.sha.slice(0, 10)}; nothing merged or pushed.`;
+      }
       if (tryGit(dir, 'merge', '-q', '--no-ff', '--no-edit', '-m', `swarm: land ${task.id} (${task.title})`, e.sha) === undefined) {
         tryGit(dir, 'merge', '--abort'); this.block(now, `${e.sha} does not merge cleanly onto ${remote}/${branch} (${target.slice(0, 10)}); send it back for a new attempt on the current target.`);
       }
