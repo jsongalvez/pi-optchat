@@ -27,13 +27,14 @@ const TASK_FIELDS = {
   owned: opt(Type.String({ description: 'Comma-separated paths the worker may change (dirs cover their contents; * and ** globs).' })),
   derived: opt(Type.String({ description: 'Comma-separated paths regenerated at integration, not owned writes.' })),
   repo: opt(Type.String({ description: 'Git repository a writer works in, cloned per attempt; with branch.' })), branch: opt(Type.String()),
+  remote: opt(Type.String({ description: 'Remote that accepted work is pushed to when it lands (needs push in the authorization).' })),
   skill: opt(Type.String({ description: 'Skill the worker opens for the method, when you know it.' })),
   worker_model: opt(Type.String({ description: 'provider/id from models(); unset: profile default.' })), worker_thinking: opt(Type.String()),
   reviewer_model: opt(Type.String()), reviewer_thinking: opt(Type.String()),
   cap_usd: opt(Type.Number({ description: 'Spend cap for this task in normalized public API dollars.' })),
 };
 const taskSpec = (a: Record<string, any>, auth: string) => ({ id: a.task, auth, title: a.title, goal: a.goal, deps: list(a.deps), owned: list(a.owned), derived: list(a.derived),
-  ...a.repo ? { repo: { path: a.repo, branch: a.branch || 'main' } } : {}, ...a.skill ? { skill: a.skill } : {},
+  ...a.repo ? { repo: { path: a.repo, branch: a.branch || 'main', ...a.remote ? { remote: a.remote } : {} } } : {}, ...a.skill ? { skill: a.skill } : {},
   worker: { ...a.worker_model ? { model: a.worker_model } : {}, ...a.worker_thinking ? { thinking: a.worker_thinking } : {} },
   reviewer: { ...a.reviewer_model ? { model: a.reviewer_model } : {}, ...a.reviewer_thinking ? { thinking: a.reviewer_thinking } : {} },
   ...a.cap_usd !== undefined ? { capUsd: a.cap_usd } : {} });

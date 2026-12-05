@@ -47,10 +47,13 @@ import { randomUUID } from 'node:crypto';
 import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { boardDirectory } from './board/board.ts';
 import { leadTool } from './board/tools.ts';
+import { showBoard } from './board/view.ts';
 import { readSettings, relayChoice } from './board/settings.ts';
 import { Workspaces } from './board/workspace.ts';
 
 const binding = 'optchat.profile';
+/** The swarm board's key; OPTCHAT_SWARM_KEY picks another where a terminal eats Alt+S. /optchat swarm always works. */
+const SWARM_KEY = inspectorShortcut(process.env.OPTCHAT_SWARM_KEY ?? 'alt+s');
 /** The profile a session is bound to; the latest binding wins. */
 function boundProfile(entries: readonly FileEntry[]) {
   const saved = entries.findLast((e): e is CustomEntry => e.type === 'custom' && e.customType === binding);
@@ -749,6 +752,16 @@ export default function optchat(pi: ExtensionAPI) {
     finally { if (inspectorController === controller) inspectorController = undefined; }
   };
   pi.registerShortcut(shortcut, { description: 'Inspect OptChat agents, usage and background activity', handler: ctx => inspect(ctx, 'agents') });
+  /** The swarm board, full screen and read-only; the same projection as the lead's swarm status and the Rex tab. */
+  const openBoard = async (ctx: ExtensionContext) => {
+    try {
+      const a = required();
+      if (ctx.mode !== 'tui') throw new Error('The swarm board view requires interactive Pi; use the swarm tool or scripts/swarm-status.ts.');
+      const board = a.swarm.open();
+      await showBoard(ctx, { view: () => a.swarm.view(), subscribe: redraw => board.subscribe(() => redraw()) });
+    } catch (error) { ctx.ui.notify(errorText(error), 'error'); }
+  };
+  pi.registerShortcut(SWARM_KEY, { description: 'Swarm board: who owes what, problems first', handler: ctx => openBoard(ctx) });
   const command = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
     if (remote && !remote.ended || rpcWindow) { ctx.ui.notify('Manage this profile in its original window. Here use /tell-main or /complete.', 'info'); return; }
     if (importing) throw new Error('Close the import dialog before changing profile settings.');
@@ -825,6 +838,7 @@ export default function optchat(pi: ExtensionAPI) {
     if (action === 'model') return pickModel(ctx, 'compactor');
     if (action === 'agents model') return pickModel(ctx, 'subagent');
     if (action === 'agents' || action === 'usage' || action === 'activity') return inspect(ctx, action);
+    if (action === 'swarm') return openBoard(ctx);
     if (action === 'instructions') {
       const a = required();
       const edited = await ctx.ui.editor(`${a.name} · AGENTS.md`, readInstructions(a.dir));
@@ -837,7 +851,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (ctx.hasUI) execFile(isWindows ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open', [file], error => { if (error && (!isWindows || error.code === 'ENOENT')) ctx.ui.notify(`Open ${file}`, 'info'); });
       ctx.ui.notify(file, 'info'); return;
     }
-    if (action) throw new Error('Use /optchat [profile|settings|model|agents|usage|activity|instructions|browse|import].');
+    if (action) throw new Error('Use /optchat [profile|settings|model|agents|usage|activity|swarm|instructions|browse|import].');
   };
   /** A connected window, whether its agent runs in the owner (`remote`) or here (`rpcWindow`). */
   const window = (): { complete(ctx: ExtensionCommandContext): Promise<void>; tell(text: string): Promise<void> } | undefined => rpcWindow ?? remote;
@@ -852,7 +866,7 @@ export default function optchat(pi: ExtensionAPI) {
     try { await open.tell(args); } catch (error) { ctx.ui.notify(errorText(error), 'error'); }
   } });
   pi.registerCommand('optchat', { description: 'OptChat profiles, settings, models, agents, instructions, memory browser, and imports',
-    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'instructions', 'browse', 'import'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
+    getArgumentCompletions: prefix => ['profile', 'settings', 'model', 'agents', 'agents model', 'usage', 'activity', 'swarm', 'instructions', 'browse', 'import'].filter(s => s.startsWith(prefix)).map(value => ({ value, label: value })),
     handler: async (args, ctx) => { try { await command(args, ctx); } catch (error) { ctx.ui.notify(errorText(error), 'error'); } },
   });
 }

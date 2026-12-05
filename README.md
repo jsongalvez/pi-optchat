@@ -123,6 +123,8 @@ Ask in plain words, for example: "Spawn an agent to investigate this repository 
 
 More (MCP inheritance, per-task models, report formats, the "agents at work" status line, resume rules): [docs/subagents.md](docs/subagents.md).
 
+For work the owner approves to run without the main chat in the loop (an orchestrator, fresh workers, blind reviewers, one durable board, a spend and quota limit, Alt+S view): [docs/swarm.md](docs/swarm.md).
+
 ## Background commands
 
 The `background` tool (main agent and subagents) runs a long command (a script, a build, a campaign, `gh run watch`) without a model turn spent waiting on it.

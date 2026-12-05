@@ -1,0 +1,21 @@
+# Swarm board
+
+Work the owner approves, run by an orchestrator and fresh workers, with one durable record of who owes what. Code in `src/board/`; design and its reasons in the owner's design notes (swarm-board-2026-12-05).
+
+## Layers
+owner ↔ main chat (the lead) ↔ orchestrator ↔ fresh workers. Workers and reviewers report to the board, never to the main chat. The lead gets only escalations, "authorization done" notes and owner to-dos; to-dos show at the start of every main-chat turn and on the status line.
+
+## Use (the lead)
+- `swarm authorize` with the owner's words quoted exactly (checked against his messages), a scope and operations: `research`, `build` (repository work), `push` (landing), `plan` (the orchestrator may plan new work itself: only when the owner asked it to keep going).
+- `swarm task` adds work under it: goal, deps, owned/derived paths, repo + branch (+ remote for landing), skill, worker/reviewer model, `cap_usd`.
+- `swarm status`; `accept` / `send_back` / `cancel`; `hold` / `resume` / `cancel_auth` / `supersede`; `resolve` an owner to-do.
+- View: **Alt+S** (or `/optchat swarm`; `OPTCHAT_SWARM_KEY` picks another key). Outside Pi: `node --import tsx scripts/swarm-status.ts <profile> [--watch|--json]`; as a Rex tab: `scripts/swarm-board-tab.sh <profile> [rex session]`. All read-only.
+
+## Settings: `<profile>/swarm/settings.json` (all optional)
+`relay` {model, thinking} (default newest Opus, medium) · `capUsd`, `reserveUsd` · `quotaCommand` (prints `{"ts": ISO, "windows": {"name": {"percent": n}}}`), `quotaStopPercent` (90), `quotaMaxAgeMinutes` (30) · `minFreeGb` (3) · `cloneRoot` (/mnt/data/swarm-clones) · `silentMinutes` (20), `fenceMinutes` (90), `watchSeconds` (60) · `repos` {"/path": {bootstrap, derive, test, timeoutMinutes}}.
+
+## What the limit sees
+Every model request of a board run (worker, reviewer, orchestrator, and their in-session compaction) passes a gated model runtime: a denied request never goes out. Admission checks disk, quota, swarm and task caps before any run starts. Not seen: the main chat, and anything a shell starts (`pi -p`, agy, opencode). Cost is Pi's normalized public price, not a bill; unpriced tokens are counted as unknown.
+
+## Files
+`swarm/board.jsonl` (the record; append-only), `swarm/tasks.json` (derived view), `swarm/relay/` (the orchestrator's memory), `swarm/settings.json`.

@@ -5,7 +5,7 @@ import { count, oneLine } from './inspector.ts';
 import { frame, showModel } from './settings-page.ts';
 
 /** What `/optchat` offers, in menu order; each is also `/optchat <action>`. */
-export const ACTIONS = ['profile', 'settings', 'model', 'agents', 'usage', 'activity', 'instructions', 'browse', 'import'] as const;
+export const ACTIONS = ['profile', 'settings', 'model', 'agents', 'usage', 'activity', 'swarm', 'instructions', 'browse', 'import'] as const;
 export type MenuAction = typeof ACTIONS[number];
 const DESCRIPTIONS: Record<MenuAction, string> = {
   profile: 'Switch or create a profile',
@@ -14,6 +14,7 @@ const DESCRIPTIONS: Record<MenuAction, string> = {
   agents: 'Live agent tree and saved runs',
   usage: 'Token usage and cost estimates',
   activity: 'Memory gauge and running agents',
+  swarm: 'Swarm board: owner to-dos, who owes what (Alt+S)',
   instructions: 'Edit this profile\'s AGENTS.md',
   browse: 'Open a readable snapshot of memory',
   import: 'Import history, or resume a paused import',
