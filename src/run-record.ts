@@ -47,6 +47,8 @@ export interface RunInfo {
   guidance: Guidance[];
   /** A Pathfinder field-map scout's procedure, pinned at dispatch (text and hash), so a resume gets the same copy (see pathfinder.ts). */
   pack?: { name: string; source: string; sha: string; text: string };
+  /** Owner holds this work met at dispatch and the later owner message that lifted each: its owner-message reference (owner-hold.ts). */
+  authority?: { phase: string; hold: string; approval: string }[];
   /** A run the swarm board started (src/board): its role, and for workers and reviewers the task attempt it serves and the delivery
    * that started it. It reports to the board, never to the main agent. */
   board?: BoardBinding;

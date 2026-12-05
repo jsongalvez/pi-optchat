@@ -23,6 +23,8 @@ import { readSettings, roleChoice } from './settings.ts';
 import { COVERAGE, gatedRuntime, providerOf, Spend, type Block } from './spend.ts';
 import { Watchdog } from './watchdog.ts';
 import type { UsageEntry } from '../usage.ts';
+import { briefPhases, holds, ownerGate, type OwnerMessage, type Scope } from '../owner-hold.ts';
+import { normal } from '../pathfinder.ts';
 
 export interface SwarmDeps {
   profileDirectory: string;
@@ -31,6 +33,8 @@ export interface SwarmDeps {
   lead: (text: string) => Promise<void>;
   /** Whether the owner wrote these words in a message (the profile's memory). */
   userSaid: (words: string) => boolean;
+  /** The owner's own messages in order, for his holds (owner-hold.ts). Without it no hold is sensed. */
+  owner?: () => readonly OwnerMessage[];
   compress: Compressor;
   /** Where the relay works, and where workers without a repository start. */
   cwd: () => string;
@@ -99,6 +103,18 @@ export class Swarm {
   }
   get opened() { return this.boardValue; }
   userSaid(words: string) { return this.deps.userSaid(words); }
+  /** The owner's latest message holding these words: an authorization's owner-message reference. */
+  private ownerMessage(words: string) { return this.deps.owner?.().findLast(m => normal(m.text).includes(normal(words))); }
+  /** Why the owner's words can't authorize work: they hold work instead of approving it ("let me give it a task"). */
+  holdingWords(words: string) {
+    const said = this.ownerMessage(words), held = said ? [...holds(said.text)] : [];
+    return held.length ? `those words hold work (${held.join(', ')}); they do not approve any. Quote the owner's go, or ask him.` : undefined;
+  }
+  /** Why board work in these phases may not start under this authorization: an owner hold after its words (owner-hold.ts). */
+  ownerRefusal(phases: Iterable<Scope>, auth?: string) {
+    const messages = this.deps.owner?.() ?? [], words = auth ? this.open().state.auths.get(auth)?.words : undefined;
+    return messages.length ? ownerGate(messages, phases, words ? this.ownerMessage(words) : undefined).refusal : undefined;
+  }
   status(o: { full?: boolean }) { return statusText(this.view(), o); }
   view() {
     const v = projection(this.open().state, this.open().date());
@@ -177,6 +193,9 @@ export class Swarm {
     const board = this.open(), task = board.state.tasks.get(id);
     if (!task) throw new BoardRefusal(`No task ${id}.`);
     if (!brief.trim()) throw new BoardRefusal('A worker needs a brief.');
+    // A hold the owner gave after this task was queued stops it here, before anything is claimed or spent.
+    const held = this.ownerRefusal([...briefPhases(`${task.goal}\n${brief}`), ...task.repo ? ['build' as const] : []], task.auth);
+    if (held) throw new BoardRefusal(held);
     const blocked = this.admit(task, 'worker', run.model);
     if (blocked) { board.do('system', { type: 'block', task: id, reason: blocked.reason, note: blocked.note }); return `Not started: ${blocked.note}`; }
     if (task.repo && !this.deps.workspace) throw new BoardRefusal('Repository tasks need worker clones, which this Pi has not set up.');

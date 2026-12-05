@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { ImageContent, TextContent } from '@earendil-works/pi-ai';
 import type { RunInfo } from './run-record.ts';
+import { ownerGate, type OwnerMessage } from './owner-hold.ts';
 
 // The Pathfinder skill's step-3 gate, held in code: a field-map stage (a scout brief naming the run file and field-map, or the lead
 // writing the run file's Fields section) needs the CURRENT shapes confirmed, and the stage gets the pinned field-map procedure once
@@ -18,6 +19,8 @@ export interface GateDeps {
   run: (id: string) => RunInfo | undefined;
   /** Whether the user said this (a user message in the profile's memory holds it), for an owner confirmation. */
   userSaid: (quote: string) => boolean;
+  /** The owner's own messages in order, for his holds (owner-hold.ts). */
+  owner?: () => OwnerMessage[];
 }
 export const PACK_SKILL = 'field-map';
 const RUN_FILE = /(?:~\/|\/|\.{1,2}\/)?[\w.~/-]*pathfinder\.md\b/g;
@@ -139,6 +142,9 @@ export function leadToolCall(toolName: string, input: Record<string, unknown>, c
   pack: () => PackChoice, append: (customType: string, data: unknown) => void) {
   const after = written(toolName, input, cwd);
   if (!after) return undefined;
+  // Starting a new run file starts the Pathfinder stage itself: not while the owner holds it ("formulate first, don't start the pathfind").
+  const held = !existsSync(after.path) && deps.owner ? ownerGate(deps.owner(), ['scout']).refusal : undefined;
+  if (held) return { block: true, reason: `${held} (This write starts the Pathfinder run file ${after.path}.)` };
   const file = parseRunFile(after.text), reason = unconfirmed(file, deps);
   if (file.fields && !parseRunFile(after.before).fields && reason) return { block: true, reason: `Refused: this write starts the Fields (field-map) stage of ${after.path} before its shapes are confirmed. ${reason}` };
   const last = leadState(entries);

@@ -53,11 +53,14 @@ export const leadTool = (get: () => Swarm) => tool({ name: 'swarm', label: 'Swar
       case 'escalations': return swarm.status({ full: a.full });
       case 'authorize': {
         if (!a.words || !swarm.userSaid(a.words)) throw new BoardRefusal('words must be the owner\'s own message, quoted exactly as he wrote it; nothing he said matches.');
+        const holding = swarm.holdingWords(a.words);
+        if (holding) throw new BoardRefusal(holding);
         const id = a.auth || `a${board.state.auths.size + 1}`;
         board.do('lead', { type: 'authorize', id, words: a.words, scope: a.scope ?? '', operations: list(a.operations) as Operation[], policy: swarm.policy });
         return `Recorded authorization ${id}.`;
       }
-      case 'task': board.do('lead', { type: 'create', task: taskSpec(a, a.auth) }); swarm.kick(); return `Task ${a.task} is on the board; the orchestrator takes it from here.`;
+      case 'task': { const held = swarm.ownerRefusal(['task'], a.auth); if (held) throw new BoardRefusal(held); }
+        board.do('lead', { type: 'create', task: taskSpec(a, a.auth) }); swarm.kick(); return `Task ${a.task} is on the board; the orchestrator takes it from here.`;
       case 'accept': board.do('lead', { type: 'accept', task: a.task }); swarm.kick(); return `${a.task} accepted.`;
       case 'send_back': board.do('lead', { type: 'send_back', task: a.task, reason: a.reason }); return `${a.task} sent back.`;
       case 'cancel': board.do('lead', { type: 'cancel', task: a.task, reason: a.reason }); swarm.kick(); return `${a.task} cancelled.`;
@@ -87,7 +90,8 @@ export const relayTool = (swarm: Swarm) => tool({ name: 'board', label: 'Swarm b
       case 'escalate': board.do('orchestrator', { type: 'escalate', text: a.text, task: a.task }); swarm.kick(); return 'Escalated to the lead.';
       case 'todo': board.do('orchestrator', { type: 'todo', text: a.text, task: a.task }); return 'Added to the owner\'s to-dos.';
       case 'unblock': board.do('orchestrator', { type: 'unblock', task: a.task }); return `${a.task} unblocked.`;
-      case 'create': board.do('orchestrator', { type: 'create', task: taskSpec(a, a.auth) }); return `Task ${a.task} created.`;
+      case 'create': { const held = swarm.ownerRefusal(['task'], a.auth); if (held) throw new BoardRefusal(held); }
+        board.do('orchestrator', { type: 'create', task: taskSpec(a, a.auth) }); return `Task ${a.task} created.`;
       case 'integrate': return swarm.integrate(a.task);
     }
     throw new BoardRefusal(`Unknown action ${a.action}.`);

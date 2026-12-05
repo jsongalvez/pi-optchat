@@ -326,7 +326,7 @@ export default function optchat(pi: ExtensionAPI) {
       if (recovered) ctx.ui.notify(`Recovered ${recovered} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
       // The swarm board (src/board): its runs report to it, never here; this chat gets only escalations and owner to-dos.
       const swarm: Swarm = new Swarm({ profileDirectory: dir, children: () => children, lead: text => deliverReport(text, { once: true }),
-        userSaid: words => children.gate.userSaid(words), cwd: () => config.project && existsSync(config.project) ? config.project : ctx.cwd,
+        userSaid: words => children.gate.userSaid(words), owner: () => children.gate.owner?.() ?? [], cwd: () => config.project && existsSync(config.project) ? config.project : ctx.cwd,
         relayModel: () => relayChoice(boardDirectory(dir), ctx.modelRegistry), subagentProvider: () => config.subagent.provider, warn: text => ctx.ui.notify(`Swarm: ${text}`, 'warning'),
         // The relay's summaries count toward the swarm's spend (metered; admission, not the per-request gate, limits them).
         compress: createCompressor(ctx.modelRegistry, () => config.compactor, { onUsage: message => usage.add({ id: randomUUID(), date: new Date().toISOString(), role: 'compactor', session: sessionId,

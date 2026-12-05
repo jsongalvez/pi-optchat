@@ -27,6 +27,7 @@ import { DEFAULT_SETTINGS, type Settings } from './settings.ts';
 import { THINKING } from './profiles.ts';
 import { oneLine } from './inspector.ts';
 import { Background, backgroundTool, STARTED, type Job } from './background.ts';
+import { briefPhases, ownerGate, type Authority } from './owner-hold.ts';
 import { dispatchRefusal, fieldMapRunFile as fieldMapStage, leadPack, leadToolCall, normal, resolvePack, ShellGate, withPack, type GateDeps, type Pack } from './pathfinder.ts';
 
 export interface LiveRun {
@@ -101,7 +102,8 @@ export const TASKS = Type.Array(Type.Object({ task: Type.String(), title: Type.O
   model: Type.Optional(Type.String({ description: 'Unset means the profile\'s subagent model (named in your instructions). Set it when your instructions assign a model to this kind of job, as provider/id from models().' })),
   thinking: Type.Optional(StringEnum(THINKING, { description: 'Leave unset for the profile\'s subagent level. Set when the user asks for one, and always when the task names a model other than the profile\'s: the profile\'s level is for its own model only.' })),
   memory: Type.Optional(StringEnum(['view', 'none'], { description: 'Leave unset for the profile\'s default for subagents (your instructions name it). \'none\' starts the child with its task alone: no view, no zoom/date. \'view\' asks for the view when the profile sets none.' })),
-  context: Type.Optional(StringEnum(['files', 'none'], { description: 'Leave unset to start the child with the context files every session loads: the host AGENTS.md and the project\'s own. \'none\' starts it with no context files and no profile rules, so it reads only its task and OptChat\'s own text: that is how a blind run or an independent judge is started, and its own children stay without them too.' })) }), { minItems: 1 });
+  context: Type.Optional(StringEnum(['files', 'none'], { description: 'Leave unset to start the child with the context files every session loads: the host AGENTS.md and the project\'s own. \'none\' starts it with no context files and no profile rules, so it reads only its task and OptChat\'s own text: that is how a blind run or an independent judge is started, and its own children stay without them too.' })),
+  phase: Type.Optional(StringEnum(['analysis', 'formulate', 'research', 'scout', 'build'], { description: 'What the job does. A build (repository changes) or a Pathfinder scout the user held does not start until he approves it in a later message.' })) }), { minItems: 1 });
 export type Task = Static<typeof TASKS>[number];
 /** What a task's `memory` comes out as, and why: the four rows of the precedence (see `launch`). */
 type EffectiveMemory = { memory: 'view' | 'none'; memoryFrom: MemoryFrom };
@@ -301,8 +303,12 @@ export class Children {
       // Pathfinder's step-3 gate: a field-map scout on unconfirmed shapes is refused before anything starts; a confirmed one is pinned its procedure.
       const pack = this.settings.pinnedSkills ? resolvePack(this.skills(parentId)) : 'off' as const, refusal = dispatchRefusal(task.task, taskDirectory(cwd, task.cwd), context.context === 'none', this.gate, pack);
       if (refusal) throw new Error(refusal);
+      // The owner's holds (owner-hold.ts): a held build or scout waits for his later go; the board checks its own work at start.
+      const owner = binding ? undefined : ownerGate(this.gate.owner?.() ?? [], briefPhases(task.task, task.phase));
+      if (owner?.refusal) throw new Error(owner.refusal);
+      const authority = owner?.authority.length ? { authority: owner.authority } : {};
       const staged = pack !== 'off' && context.context !== 'none' && fieldMapStage(task.task, taskDirectory(cwd, task.cwd)) ? { pack } : {};
-      return { ...task, model, thinking: task.thinking ?? profile.thinking, ...memory, ...context, ...staged };
+      return { ...task, model, thinking: task.thinking ?? profile.thinking, ...memory, ...context, ...staged, ...authority };
     });
     if (this.closing) throw new Error('Profile is closing.');
     this.settling++;
@@ -342,13 +348,15 @@ export class Children {
   }
   /** What the field-map gate reads: run records for an independent check, the profile's memory for the user's own words. */
   readonly gate: GateDeps = { run: id => this.history.records.get(id),
-    userSaid: quote => this.memory.entries().some(e => e.kind === 'user' && normal(e.text).includes(normal(quote))) };
+    userSaid: quote => this.memory.entries().some(e => e.kind === 'user' && normal(e.text).includes(normal(quote))),
+    // Imported history is a record, not a new instruction: only this chat's own owner messages hold or approve work.
+    owner: () => this.memory.entries().filter(e => e.kind === 'user' && !e.origin).map(e => ({ i: e.i, text: e.text })) };
   /** The skills an agent has loaded: a subagent's own session's, else the main session's. */
   private skills(id?: string) {
     const live = id ? this.running.get(id) : undefined;
     return live ? live.session.resourceLoader.getSkills().skills : this.options.skills?.() ?? [];
   }
-  private async launchBatch({ tasks, cwd, depth, parentId, connected, signal, cancelled, binding }: { binding?: BoardBinding; tasks: (Omit<Task, 'model' | 'thinking' | 'memory' | 'context'> & { model: Model<Api>; thinking: ModelChoice['thinking']; pack?: Pack } & EffectiveMemory & EffectiveContext)[]; cwd: string; depth: number;
+  private async launchBatch({ tasks, cwd, depth, parentId, connected, signal, cancelled, binding }: { binding?: BoardBinding; tasks: (Omit<Task, 'model' | 'thinking' | 'memory' | 'context'> & { model: Model<Api>; thinking: ModelChoice['thinking']; pack?: Pack; authority?: Authority[] } & EffectiveMemory & EffectiveContext)[]; cwd: string; depth: number;
     parentId?: string; connected: boolean; signal?: AbortSignal; cancelled: () => boolean }) {
     const launched: LiveRun[] = [];
     let reserved = tasks.length;
@@ -363,7 +371,7 @@ export class Children {
         // One short line without brackets, so the `[id · title]` head of its reports stays parseable and small.
         const title = oneLine(task.title ?? '').replace(/[[\]]/g, '').trim().slice(0, 128).trimEnd();
         const info: RunInfo = { id, task: task.task, ...(title ? { title } : {}), cwd: directory, model: `${task.model.provider}/${task.model.id}`, thinking: session.thinkingLevel,
-          parentSession: this.options.parentSession ?? '', parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}), memory: task.memory, memoryFrom: task.memoryFrom, context: task.context, contextFrom: task.contextFrom, ...(task.pack ? { pack: task.pack } : {}), ...(binding ? { board: binding } : {}) };
+          parentSession: this.options.parentSession ?? '', parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}), memory: task.memory, memoryFrom: task.memoryFrom, context: task.context, contextFrom: task.contextFrom, ...(task.pack ? { pack: task.pack } : {}), ...(task.authority ? { authority: task.authority } : {}), ...(binding ? { board: binding } : {}) };
         const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
         launched.push(live); this.save(info); this.running.set(id, live);
         this.launching--; reserved--;
