@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { atomicWrite } from './store.ts';
@@ -31,9 +31,10 @@ export const isActiveRun = (run: RunInfo) => run.state === 'running' || run.stat
 export const isRunning = (run: RunInfo) => isActiveRun(run) && run.state !== 'paused';
 /** Messages queued for a run that it never read. */
 export const undelivered = (run: RunInfo) => run.guidance.filter(g => g.state === 'undelivered').map(g => g.text);
-/** A run's saved session, or undefined if it is missing or unreadable. */
+/** A run's saved session, or undefined if it is missing or unreadable. Resumed runs use it, so new sessions stay in its folder (Pi 1.8
+ * puts them in the cwd's default folder unless told). */
 export function savedSession(run: RunInfo) {
-  try { return run.sessionFile && existsSync(run.sessionFile) ? SessionManager.open(run.sessionFile) : undefined; } catch { return undefined; }
+  try { return run.sessionFile && existsSync(run.sessionFile) ? SessionManager.open(run.sessionFile, dirname(run.sessionFile)) : undefined; } catch { return undefined; }
 }
 
 /** Whether process `pid` still runs (on this machine; windows connect over a local socket). */
