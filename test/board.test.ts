@@ -182,6 +182,39 @@ test('evidence: an empty commit, a commit off the assigned base and out-of-scope
   assert.ok(covers('src/**/*.ts', 'src/a/b.ts') && covers('evals/results/*', 'evals/results/x.json') && !covers('src/*.ts', 'src/a/b.ts'));
 });
 
+test('cancelling a prerequisite names its direct and transitive downstream tasks as deadlocked', () => {
+  const board = seeded();
+  board.do('lead', { type: 'create', task: { id: 't3', words: 'build the swarm board', title: 'Third', goal: 'Use t2', deps: ['t2'] } });
+  board.do('orchestrator', { type: 'cancel', task: 't1', reason: 'Not needed.' });
+  const notices = board.pending(to => to === 'orchestrator' || to === 'lead').filter(d => /deadlocked/.test(d.text));
+  assert.equal(notices.length, 2, 'the orchestrator and the lead each hear once');
+  for (const d of notices) assert.ok(/t2/.test(d.text) && /t3/.test(d.text), d.text);
+  const view = projection(board.state, new Date());
+  assert.match(view.tasks.find(t => t.id === 't2')!.owes, /deadlocked: cancelled dep t1/);
+  assert.match(view.tasks.find(t => t.id === 't3')!.owes, /deadlocked: cancelled dep t1/, 'transitive cancellation is shown');
+});
+
+test('creating on a cancelled dependency is refused live, while replaying such a journal still succeeds', () => {
+  const board = seeded();
+  board.do('orchestrator', { type: 'cancel', task: 't1', reason: 'Not needed.' });
+  refused(() => board.do('lead', { type: 'create', task: { id: 't4', words: 'build the swarm board', title: 'Fourth', goal: 'x', deps: ['t1'] } }), /dependency t1 is cancelled/);
+  refused(() => board.do('lead', { type: 'create', task: { id: 't5', words: 'build the swarm board', title: 'Fifth', goal: 'x', deps: ['t2'] } }), /dependency t1 is cancelled/);
+
+  const dir = temp(), at = '2026-12-01T00:00:00.000Z';
+  const line = (seq: number, cmd: object) => JSON.stringify({ seq, at, actor: 'lead', cmd, deliveries: [] });
+  writeFileSync(join(dir, 'board.jsonl'), [line(1, { type: 'create', task: { id: 't1', words: 'build the swarm board', title: 'one', goal: 'g' } }),
+    line(2, { type: 'cancel', task: 't1', reason: 'gone' }),
+    line(3, { type: 'create', task: { id: 't2', words: 'build the swarm board', title: 'two', goal: 'g', deps: ['t1'] } })].join('\n') + '\n');
+  const replayed = new Board(dir);
+  assert.equal(replayed.state.tasks.get('t2')!.state, 'queued', 'an old journal keeps its line, so replay never fails');
+});
+
+test('claiming a task whose dependency is cancelled is refused as deadlocked', () => {
+  const board = seeded();
+  board.do('orchestrator', { type: 'cancel', task: 't1', reason: 'Not needed.' });
+  refused(() => board.do('orchestrator', { type: 'claim', task: 't2' }), /deadlocked: dependency t1 is cancelled/);
+});
+
 test('sideways questions: one at a time, only to a live attempt, no cycles, a missed deadline goes to the orchestrator once', () => {
   const board = seeded();
   board.do('lead', { type: 'create', task: { id: 't3', words: 'build the swarm board', title: 'Third', goal: 'x' } });

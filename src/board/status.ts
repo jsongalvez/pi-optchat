@@ -1,6 +1,6 @@
 /** What the board shows: one projection, built from the state, read by every view (the status tool, Alt+S, the Rex tab through
  * tasks.json, the lead's turn-start to-dos). Problems first. Nothing here changes the board. */
-import { current, ready } from './reduce.ts';
+import { current, deadlockedDeps, ready } from './reduce.ts';
 import type { BoardState, Task } from './types.ts';
 
 export interface TaskRow {
@@ -32,7 +32,10 @@ export interface BoardView {
 function owes(state: BoardState, task: Task): string {
   const a = current(task);
   switch (task.state) {
-    case 'queued': return ready(state, task) ? 'orchestrator: start it' : `waits for ${task.deps.filter(d => state.tasks.get(d)?.state !== 'accepted').join(', ')}`;
+    case 'queued': {
+      const dead = deadlockedDeps(state, task);
+      return dead.length ? `deadlocked: cancelled dep ${dead.join(', ')}` : ready(state, task) ? 'orchestrator: start it' : `waits for ${task.deps.filter(d => state.tasks.get(d)?.state !== 'accepted').join(', ')}`;
+    }
     case 'claimed': return `worker #${a?.n}: submit`;
     case 'submitted': return 'reviewer: review';
     case 'reviewed': return 'orchestrator: accept or send back';

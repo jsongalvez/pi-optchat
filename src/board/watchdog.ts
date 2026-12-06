@@ -6,7 +6,7 @@
 import type { Children } from '../agents.ts';
 import type { Swarm } from './swarm.ts';
 import type { Block } from './spend.ts';
-import { ready } from './reduce.ts';
+import { deadlockedDeps, ready } from './reduce.ts';
 import { killOpencodeProcessGroup, opencodeAlive } from './opencode.ts';
 import type { SwarmSettings } from './settings.ts';
 import type { Task } from './types.ts';
@@ -18,6 +18,8 @@ const UNBOUND_MS = 5 * 60_000;
 export class Watchdog {
   private timer: NodeJS.Timeout | undefined;
   private readonly nudged = new Set<string>();
+  /** Queued tasks already reported deadlocked, by task and cancelled dependency, so each is said once. */
+  private readonly deadlocked = new Set<string>();
   /** Free-limit holds already woken about, by their expiry, so ready work is woken once per hold. */
   private readonly holdWoken = new Set<number>();
   private told: string | undefined;
@@ -80,6 +82,17 @@ export class Watchdog {
       } else if (a.state === 'running' && now - last > s.silentMinutes * 60_000) {
         board.do('system', { type: 'silent', task: task.id, attempt: a.n }); did.push(`silent ${task.id}#${a.n}`);
       }
+    }
+    // A queued task whose dependency was already cancelled (a journal loaded from disk) can never start: say so once.
+    for (const t of open) {
+      if (t.state !== 'queued') continue;
+      const dead = deadlockedDeps(board.state, t);
+      if (!dead.length) continue;
+      const key = `${t.id}:${dead.join(',')}`;
+      if (this.deadlocked.has(key)) continue;
+      this.deadlocked.add(key);
+      board.do('system', { type: 'notice', task: t.id, text: `${t.id} is queued but deadlocked: dependency ${dead.join(', ')} is cancelled. Cancel or recreate it.` });
+      did.push(`deadlocked ${t.id}`);
     }
     // A task blocked by a limit that has cleared goes back to waiting for a new attempt, and the orchestrator hears it once.
     for (const t of open) if (t.state === 'blocked' && t.blocked && LIMITS.has(t.blocked.reason) && !this.deps.limit(t)) {

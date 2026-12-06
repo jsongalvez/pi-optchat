@@ -58,6 +58,33 @@ const ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 /** Dependencies accepted: an ordinary downstream task never sees unaccepted work. */
 export const ready = (state: BoardState, task: Task) => task.deps.every(d => state.tasks.get(d)?.state === 'accepted');
 
+/** Dependency IDs, direct or transitive, that are cancelled: this task can never be ready, however long it waits. */
+function cancelledDeps(state: BoardState, deps: string[]): string[] {
+  const dead = new Set<string>(), seen = new Set<string>();
+  const walk = (id: string) => {
+    if (seen.has(id)) return; // A cycle must not spin forever.
+    seen.add(id);
+    const dep = state.tasks.get(id);
+    if (!dep) return;
+    if (dep.state === 'cancelled') { dead.add(id); return; }
+    for (const d of dep.deps) walk(d);
+  };
+  for (const d of deps) walk(d);
+  return [...dead];
+}
+/** The cancelled dependencies, direct or transitive, that leave `task` permanently queued. */
+export const deadlockedDeps = (state: BoardState, task: Task): string[] => cancelledDeps(state, task.deps);
+/** Non-terminal tasks that depend on `id` directly or through other tasks (cycle-safe). */
+function dependents(state: BoardState, id: string): Task[] {
+  const waits = (deps: string[], seen: Set<string>): boolean => deps.some(d => {
+    if (d === id) return true;
+    if (seen.has(d)) return false;
+    seen.add(d);
+    return waits(state.tasks.get(d)?.deps ?? [], seen);
+  });
+  return [...state.tasks.values()].filter(t => t.id !== id && !isTerminal(t) && waits(t.deps, new Set()));
+}
+
 /** Checks the evidence's shape; evidence.ts checks it against the repository or file before the command is given. */
 export function evidenceRefusal(e: Evidence | undefined): string | undefined {
   if (!e || typeof e !== 'object') return 'Submission needs evidence: a commit, a file, or a no-change verdict.';
@@ -118,6 +145,11 @@ export function plan(state: BoardState, actor: Actor, cmd: Command, at: string, 
       const deps = spec.deps ?? [];
       if (deps.some(d => !state.tasks.has(d))) return no('Every dependency must be an existing task.');
       if (spec.capUsd !== undefined && !(spec.capUsd >= 0)) return no('A spend cap must be a non-negative number.');
+      // A live create may not build on cancelled work; replay must still accept old journals that did.
+      if (!replay) {
+        const dead = cancelledDeps(state, deps);
+        if (dead.length) return no(`Task ${spec.id} cannot start: its dependency ${dead.join(', ')} is cancelled. Cancel or recreate ${dead.length > 1 ? 'them' : 'it'}.`);
+      }
       if (deps.every(d => state.tasks.get(d)?.state === 'accepted')) send('orchestrator', 'ready', `${spec.id} is ready to start: ${spec.title}`, spec.id);
       return ok(() => {
         state.tasks.set(spec.id, { id: spec.id, ...spec.auth ? { auth: spec.auth } : {}, ...spec.words ? { words: spec.words } : {}, title: spec.title, goal: spec.goal, createdBy: actor, reviewer: { ...spec.reviewer },
@@ -131,6 +163,8 @@ export function plan(state: BoardState, actor: Actor, cmd: Command, at: string, 
       if (actor !== 'orchestrator' && actor !== 'lead' && actor !== 'system') return no('Workers cannot start work.');
       if (!task) return no(`No task ${cmd.task}.`);
       if (task.state !== 'queued' && task.state !== 'sent_back') return no(`Task ${task.id} is ${task.state}; only queued or sent-back work can be claimed.`);
+      const dead = deadlockedDeps(state, task);
+      if (dead.length) return no(`Task ${task.id} is deadlocked: dependency ${dead.join(', ')} is cancelled; cancel or recreate it.`);
       if (heldNote()) return no(heldNote()!);
       if (!ready(state, task)) return no(`Task ${task.id} waits for ${task.deps.filter(d => state.tasks.get(d)?.state !== 'accepted').join(', ')} to be accepted.`);
       return ok(() => {
@@ -225,6 +259,14 @@ export function plan(state: BoardState, actor: Actor, cmd: Command, at: string, 
       if (!task) return no(`No task ${cmd.task}.`);
       if (isTerminal(task)) return no(`Task ${task.id} is already ${task.state}.`);
       if (!text(cmd.reason)) return no('Cancelling needs a reason.');
+      // Anything waiting on this task can no longer start: say so now, rather than letting it sit queued forever.
+      const downstream = dependents(state, task.id);
+      if (downstream.length) {
+        const ids = downstream.map(t => t.id).join(', ');
+        const body = `${task.id} was cancelled, so these downstream tasks are deadlocked and can never start: ${ids}. Cancel or recreate them.`;
+        send('orchestrator', 'exception', body, task.id);
+        send('lead', 'escalation', body, task.id);
+      }
       return ok(() => { fenceLive(task); task.state = 'cancelled'; });
     }
     case 'ask': {
