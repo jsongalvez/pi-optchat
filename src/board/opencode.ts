@@ -76,6 +76,14 @@ export function appendRunLog(boardDir: string, run: string, out: string): string
   appendFileSync(file, out && !out.endsWith('\n') ? `${out}\n` : out);
   return file;
 }
+/** Appends one arriving chunk to the run's log exactly as it arrived (no newline is invented mid-line), so a live watch
+ * can follow the file while the run is still going and the finished log holds the whole output. */
+export function appendRunChunk(boardDir: string, run: string, chunk: string): string {
+  const file = runLogPath(boardDir, run);
+  mkdirSync(dirname(file), { recursive: true });
+  appendFileSync(file, chunk);
+  return file;
+}
 /** One finished free run, appended to the board's own file. tokens undefined: the run gave no count (shown as unknown). */
 export interface Receipt { task: string; attempt: number; model: string; tier: 'free'; usd: 0; tokens?: { input: number; output: number }; exit: number | null; at: string }
 const FILE = 'opencode-receipts.jsonl';
@@ -86,10 +94,10 @@ export function readReceipts(dir: string): Receipt[] {
 }
 export interface Live { proc: ChildProcess; updated: number; out: string }
 /** Starts the headless run in cwd. 'done' resolves with the exit code and the output (the process's own, so nothing is lost). */
-export function startOpencode(id: string, variant: string, prompt: string, cwd: string): { live: Live; done: Promise<{ code: number | null; out: string }> } {
+export function startOpencode(id: string, variant: string, prompt: string, cwd: string, onData?: (chunk: string) => void): { live: Live; done: Promise<{ code: number | null; out: string }> } {
   const proc = spawn('opencode', ['run', '-m', `${OPENCODE_PREFIX}${id}#${variant}`, '--format', 'json', '--auto', prompt], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
   const live: Live = { proc, updated: Date.now(), out: '' };
-  const take = (b: Buffer) => { live.updated = Date.now(); if (live.out.length < 8_000_000) live.out += b.toString(); };
+  const take = (b: Buffer) => { live.updated = Date.now(); const s = b.toString(); if (live.out.length < 8_000_000) live.out += s; try { onData?.(s); } catch { /* a logging failure never costs the run */ } };
   proc.stdout!.on('data', take); proc.stderr!.on('data', take);
   return { live, done: new Promise(res => { proc.on('error', e => res({ code: -1, out: live.out + String(e) })); proc.on('close', code => res({ code, out: live.out })); }) };
 }

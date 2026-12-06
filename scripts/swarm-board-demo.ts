@@ -54,7 +54,9 @@ for (const width of widths.length ? widths : [80, 160]) {
   const show = (label: string, keys: string[]) => { for (const k of keys) screen.handleInput(k); console.log(rule(width, `Alt+S after ${label}`)); console.log(screen.render(width).join('\n')); };
   show('opening', []);
   show('Down Down Down', ['\x1b[B', '\x1b[B', '\x1b[B']);
-  show('Enter', ['\r']);
+  show('Enter (watch)', ['\r']);
+  show('Esc', ['\x1b']);
+  show('d (details)', ['d']);
   show('Esc', ['\x1b']);
   show('f', ['f']);
   screen.handleInput('\x1b'); screen.dispose();
