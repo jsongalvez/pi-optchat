@@ -126,3 +126,47 @@ test('the same patch under another sha lands at the destination commit with no m
     assert.equal(new Board(board.dir).state.tasks.get('t2')!.landedReason, 'pushed by hand to local main');
   } finally { await swarm.close(); }
 });
+
+test('mark_landed records work rebased by hand with edits when the named sha is on the branch and touches every accepted file; an unrelated named sha is refused', async () => {
+  const m = world(true);
+  const swarm = new Swarm({ profileDirectory: m.dir, warn: () => {}, lead: async () => {} } as never);
+  try {
+    const board = swarm.open();
+    const mws = new Workspaces(() => board, { root: join(m.dir, 'clones'), minFreeGb: 0 });
+    const accepted = (id: string) => {
+      board.do('lead', { type: 'create', task: { id, words: 'go', title: id, goal: 'g', owned: ['f*'], repo: { path: m.source, branch: 'main', remote: 'origin' } } });
+      const sp = mws.prepare(board.state.tasks.get(id)!, 1);
+      board.do('orchestrator', { type: 'claim', task: id, ...sp });
+      sh(sp.clone, `echo worker > f-${id}.txt && git add -A && git commit -qm ${id}`);
+      const task = board.state.tasks.get(id)!;
+      board.do(`worker:${id}#1`, { type: 'submit', task: id, attempt: 1, evidence: buildEvidence(task, { kind: 'commit', repo: sp.clone }, sp.base, sp.clone) });
+      board.do(`reviewer:${id}#1`, { type: 'review', task: id, verdict: 'pass', reason: 'ok' });
+      board.do('orchestrator', { type: 'accept', task: id });
+    };
+    accepted('t4');
+    // An unrelated commit reaches local main first: an ancestor of the tip later, but it touches no accepted file.
+    sh(m.source, 'echo other > other.txt && git add other.txt && git commit -qm other');
+    const unrelated = sh(m.source, 'git rev-parse HEAD');
+    // The lead rebases t4 by hand with an edit (a conflict fix): same file, different patch, so patch-id cannot find it.
+    sh(m.source, 'printf "worker\\nby-hand fix\\n" > f-t4.txt && git add f-t4.txt && git commit -qm t4-rebased');
+    const rebased = sh(m.source, 'git rev-parse HEAD');
+    assert.throws(() => swarm.markLanded('t4', 'landed by hand', 'lead'), /is not on main/, 'the edited patch is neither the same commit nor the same patch');
+    assert.throws(() => swarm.markLanded('t4', `rebased as ${unrelated}`, 'lead'), /is not on main/, 'an unrelated named sha (ancestor, wrong files) is refused');
+    assert.throws(() => swarm.markLanded('t4', 'rebased by hand', 'lead', 'not-a-sha'), /is not on main/, 'a named non-sha is refused');
+    assert.equal(board.state.tasks.get('t4')!.landed, undefined, 'a refused named sha records nothing');
+    const marked = swarm.markLanded('t4', `rebased as ${rebased.slice(0, 10)}`, 'lead');
+    assert.match(marked, /marked landed/);
+    assert.equal(board.state.tasks.get('t4')!.landed, rebased, 'recorded at the full rebased sha the short reason named');
+    assert.match(board.state.tasks.get('t4')!.landedReason ?? '', /rebased as/);
+    assert.equal(sh(m.dir, `git --git-dir=${m.bare} rev-list --count main`), '1', 'marking landed pushed nothing');
+    // The same by an explicit sha on the lead tool: unrelated refused, the rebased commit recorded.
+    accepted('t5');
+    sh(m.source, 'printf "worker\\nby-hand fix\\n" > f-t5.txt && git add f-t5.txt && git commit -qm t5-rebased');
+    const rebased5 = sh(m.source, 'git rev-parse HEAD');
+    const lead = leadTool(() => swarm) as any;
+    assert.match((await lead.execute('x', { action: 'mark_landed', task: 't5', reason: 'rebased by hand', sha: unrelated })).content[0].text as string, /Refused: .*is not on main/);
+    assert.equal(board.state.tasks.get('t5')!.landed, undefined);
+    assert.match((await lead.execute('x', { action: 'mark_landed', task: 't5', reason: 'rebased by hand', sha: rebased5 })).content[0].text as string, /marked landed/);
+    assert.equal(board.state.tasks.get('t5')!.landed, rebased5);
+  } finally { await swarm.close(); }
+});

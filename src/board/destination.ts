@@ -52,3 +52,17 @@ export function containedSha(repo: string, sha: string, target: string): string 
   } catch { /* the patch scan is best-effort: no match means not contained */ }
   return undefined;
 }
+
+/** Files `sha` touched: its diff to its first parent (a root commit: to the empty tree; a merge: to its first parent). */
+export function commitFiles(repo: string, sha: string): string[] {
+  const files = (tryGit(repo, 'diff-tree', '--no-commit-id', '--name-only', '-r', '--root', sha) ?? '').split('\n').filter(Boolean);
+  if (files.length) return files;
+  const parent = (tryGit(repo, 'rev-list', '--parents', '-n', '1', sha) ?? '').trim().split(/\s+/)[1];
+  return parent ? (tryGit(repo, 'diff', '--name-only', parent, sha) ?? '').split('\n').filter(Boolean) : files;
+}
+
+/** The landed sha a mark_landed reason names: `rebased as <sha>` (short or full), else a full sha named in the reason. */
+export function landedShaNamedIn(reason: string): string | undefined {
+  return reason.match(/\brebased\s+as\s+`?([0-9a-fA-F]{7,40})\b/i)?.[1]
+    ?? reason.match(/\b([0-9a-fA-F]{40})\b/)?.[1];
+}

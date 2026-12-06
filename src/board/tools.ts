@@ -45,9 +45,9 @@ const taskSpec = (_swarm: Swarm, a: Record<string, any>) => ({ id: a.task, words
 const LEAD_ACTIONS = ['status', 'task', 'accept', 'send_back', 'cancel', 'hold', 'go', 'resolve', 'escalations', 'mark_landed'] as const;
 /** The main agent's tool: puts work on the board with the owner's own words as its provenance, and settles what only the lead may. */
 export const leadTool = (get: () => Swarm) => tool({ name: 'swarm', label: 'Swarm board',
-  description: `The swarm board: work the owner asked for, run by the orchestrator and fresh workers, who report to the board, not to you. status shows owner to-dos first. task adds work; words must be the owner's own message quoted exactly (checked against memory) and stays on the task as provenance; there are no numbered approvals. accept/send_back/cancel settle a task. hold: ONLY when the owner explicitly told you to stop or hold the swarm (words quoted exactly); nothing new starts until go (his explicit go, quoted). resolve closes an owner to-do with what he said. mark_landed records accepted work already verified on its branch as landed, with a reason (no merge, no push).`,
+  description: `The swarm board: work the owner asked for, run by the orchestrator and fresh workers, who report to the board, not to you. status shows owner to-dos first. task adds work; words must be the owner's own message quoted exactly (checked against memory) and stays on the task as provenance; there are no numbered approvals. accept/send_back/cancel settle a task. hold: ONLY when the owner explicitly told you to stop or hold the swarm (words quoted exactly); nothing new starts until go (his explicit go, quoted). resolve closes an owner to-do with what he said. mark_landed records accepted work already verified on its branch as landed, with a reason (no merge, no push); work you rebased by hand with edits (patch differs) is named with sha (or 'rebased as <sha>' in the reason) and recorded only if that commit is on the branch and touches every file the accepted commit touched.`,
   parameters: Type.Object({ action: StringEnum(LEAD_ACTIONS, 'What to do'), words: opt(Type.String({ description: "The owner's exact words (task, hold, go)." })),
-    reason: opt(Type.String()), todo: opt(Type.String()), ...TASK_FIELDS, full: opt(Type.Boolean()) }),
+    reason: opt(Type.String()), sha: opt(Type.String({ description: 'mark_landed: the landed commit sha (a hand-rebased commit), verified on the branch.' })), todo: opt(Type.String()), ...TASK_FIELDS, full: opt(Type.Boolean()) }),
   execute: (a: Record<string, any>) => {
     const swarm = get(), board = swarm.open();
     const said = () => { if (!a.words || !swarm.userSaid(a.words)) throw new BoardRefusal('words must be the owner\'s own message, quoted exactly as he wrote it; nothing he said matches.'); };
@@ -60,7 +60,7 @@ export const leadTool = (get: () => Swarm) => tool({ name: 'swarm', label: 'Swar
       case 'cancel': board.do('lead', { type: 'cancel', task: a.task, reason: a.reason }); swarm.kick(); return `${a.task} cancelled.`;
       case 'hold': case 'go': said(); board.do('lead', { type: a.action, words: a.words }); swarm.kick(); return a.action === 'hold' ? 'The swarm is on hold; nothing new starts until his go.' : 'Hold lifted.';
       case 'resolve': board.do('lead', { type: 'resolve', todo: a.todo, note: a.reason }); return `To-do ${a.todo} resolved.`;
-      case 'mark_landed': return swarm.markLanded(a.task, a.reason ?? '', 'lead');
+      case 'mark_landed': return swarm.markLanded(a.task, a.reason ?? '', 'lead', a.sha ?? a.landed_sha);
     }
     throw new BoardRefusal(`Unknown action ${a.action}.`);
   } });
@@ -68,9 +68,9 @@ export const leadTool = (get: () => Swarm) => tool({ name: 'swarm', label: 'Swar
 const RELAY_ACTIONS = ['status', 'start', 'accept', 'send_back', 'cancel', 'guide', 'escalate', 'todo', 'unblock', 'integrate', 'mark_landed'] as const;
 /** The orchestrator's tool. It runs the tasks the lead put on the board; only the lead creates tasks. */
 export const relayTool = (swarm: Swarm) => tool({ name: 'board', label: 'Swarm board (orchestrator)',
-  description: 'Run the swarm board. start: claim a queued or sent-back task and start a fresh worker with your brief (name the skill when you know the method). accept/send_back: settle reviewed work (accept only what meets its goal). cancel; guide: message a live worker; escalate: tell the lead what needs the lead or owner; todo: an owner decision; unblock; integrate: land accepted repository work (work already on the target is recorded landed, no merge or push); mark_landed: record accepted work already verified on its branch as landed, with a reason (no merge, no push).',
+  description: 'Run the swarm board. start: claim a queued or sent-back task and start a fresh worker with your brief (name the skill when you know the method). accept/send_back: settle reviewed work (accept only what meets its goal). cancel; guide: message a live worker; escalate: tell the lead what needs the lead or owner; todo: an owner decision; unblock; integrate: land accepted repository work (work already on the target is recorded landed, no merge or push); mark_landed: record accepted work already verified on its branch as landed, with a reason (no merge, no push); work rebased by hand with edits is named with sha (or \'rebased as <sha>\' in the reason) and recorded only if that commit is on the branch and touches every file the accepted commit touched.',
   parameters: Type.Object({ action: StringEnum(RELAY_ACTIONS, 'What to do'), brief: opt(Type.String({ description: 'start: the worker\'s brief' })), text: opt(Type.String()),
-    reason: opt(Type.String()), ...TASK_FIELDS }),
+    reason: opt(Type.String()), sha: opt(Type.String({ description: 'mark_landed: the landed commit sha (a hand-rebased commit), verified on the branch.' })), ...TASK_FIELDS }),
   execute: async (a: Record<string, any>) => {
     const board = swarm.open();
     switch (a.action as typeof RELAY_ACTIONS[number]) {
@@ -84,7 +84,7 @@ export const relayTool = (swarm: Swarm) => tool({ name: 'board', label: 'Swarm b
       case 'todo': board.do('orchestrator', { type: 'todo', text: a.text, task: a.task }); return 'Added to the owner\'s to-dos.';
       case 'unblock': board.do('orchestrator', { type: 'unblock', task: a.task }); return `${a.task} unblocked.`;
       case 'integrate': return swarm.integrate(a.task);
-      case 'mark_landed': return swarm.markLanded(a.task, a.reason ?? '', 'orchestrator');
+      case 'mark_landed': return swarm.markLanded(a.task, a.reason ?? '', 'orchestrator', a.sha ?? a.landed_sha);
     }
     throw new BoardRefusal(`Unknown action ${a.action}.`);
   } });

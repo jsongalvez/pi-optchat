@@ -21,7 +21,7 @@ import type { Delivery, Task } from './types.ts';
 import { RELAY_RULES, reviewerBrief, workerBrief } from './prompts.ts';
 import { readSettings, reviewerChoice, ROLE_DEFAULT, roleChoice } from './settings.ts';
 import { appendReceipt, appendRunChunk, appendRunLog, assertListed, freeLimitHit, freeOpencodeId, OPENCODE_PREFIX, parseReviewVerdict, parseTokens, readReceipts, startOpencode, type Live } from './opencode.ts';
-import { containedSha, repoPath } from './destination.ts';
+import { commitFiles, containedSha, landedShaNamedIn, repoPath } from './destination.ts';
 import { buildEvidence, tryGit } from './evidence.ts';
 import { COVERAGE, gatedRuntime, providerOf, Spend, type Block } from './spend.ts';
 import { Watchdog } from './watchdog.ts';
@@ -413,8 +413,11 @@ export class Swarm {
   }
   /** Records accepted work that is already on its repository's branch as landed, by hand: the reviewed commit is verified
    * against the branch tip (the same commit, or the same patch under another sha), the caller's reason is recorded, and
-   * nothing is merged or pushed. Work that is not there is refused. */
-  markLanded(id: string, reason: string, actor: 'lead' | 'orchestrator' = 'orchestrator'): string {
+   * nothing is merged or pushed. Work that is not there is refused. A hand-rebased commit whose patch was edited by
+   * conflict fixes (so patch-id differs) may be named in the call — the `landedSha` argument, or in the reason
+   * (`rebased as <sha>`); it is recorded only if that sha is an ancestor of the branch tip and touches every file the
+   * accepted commit touched, otherwise refused as work that is not there. */
+  markLanded(id: string, reason: string, actor: 'lead' | 'orchestrator' = 'orchestrator', landedSha?: string): string {
     if (!reason?.trim()) throw new BoardRefusal('Marking a task landed by hand needs a recorded reason.');
     const board = this.open(), now = board.state.tasks.get(id);
     if (!now) throw new BoardRefusal(`No task ${id}.`);
@@ -428,8 +431,24 @@ export class Swarm {
     const target = tryGit(source, 'rev-parse', '--verify', `${now.repo.branch}^{commit}`);
     if (!target) throw new BoardRefusal(`No branch ${now.repo.branch} in ${source}.`);
     if (tryGit(source, 'cat-file', '-e', `${e.sha}^{commit}`) === undefined) tryGit(source, 'fetch', '-q', e.repo, e.sha);
-    const present = containedSha(source, e.sha, target);
-    if (!present) throw new BoardRefusal(`${id} is not on ${now.repo.branch}: commit ${e.sha.slice(0, 10)} is neither on ${target.slice(0, 10)} nor the same patch as a commit there; integrate it instead.`);
+    const named = landedSha?.trim() || landedShaNamedIn(reason);
+    let present: string | undefined;
+    if (named) {
+      if (!/^[0-9a-fA-F]{7,40}$/.test(named)) throw new BoardRefusal(`${id} is not on ${now.repo.branch}: named landed commit ${named} is not a commit sha; integrate it instead.`);
+      let resolved = tryGit(source, 'rev-parse', '--verify', `${named}^{commit}`);
+      if (!resolved) { tryGit(source, 'fetch', '-q', e.repo, named); resolved = tryGit(source, 'rev-parse', '--verify', `${named}^{commit}`); }
+      if (!resolved) throw new BoardRefusal(`${id} is not on ${now.repo.branch}: named landed commit ${named} is not in ${source}; integrate it instead.`);
+      if (tryGit(source, 'merge-base', '--is-ancestor', resolved, target) === undefined)
+        throw new BoardRefusal(`${id} is not on ${now.repo.branch}: named landed commit ${resolved.slice(0, 10)} is not an ancestor of ${target.slice(0, 10)}; integrate it instead.`);
+      const expected = e.files.length ? e.files : commitFiles(source, e.sha), touched = commitFiles(source, resolved);
+      const missing = expected.filter(f => !touched.includes(f));
+      if (missing.length)
+        throw new BoardRefusal(`${id} is not on ${now.repo.branch}: named landed commit ${resolved.slice(0, 10)} does not touch every file the accepted commit ${e.sha.slice(0, 10)} touched (missing ${missing.join(', ')}); integrate it instead.`);
+      present = resolved;
+    } else {
+      present = containedSha(source, e.sha, target);
+      if (!present) throw new BoardRefusal(`${id} is not on ${now.repo.branch}: commit ${e.sha.slice(0, 10)} is neither on ${target.slice(0, 10)} nor the same patch as a commit there; integrate it instead.`);
+    }
     board.do(actor, { type: 'landed', task: id, sha: present, reason: reason.trim() });
     return `${id} marked landed at ${present.slice(0, 10)} on ${now.repo.branch} (${reason.trim()}); nothing merged or pushed.`;
   }
