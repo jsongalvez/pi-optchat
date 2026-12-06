@@ -146,6 +146,20 @@ test('low disk: the board deletes its own junk first (landed/cancelled clones, o
   assert.equal(stuck.check(undefined, { starting: true })?.reason, 'disk', 'still under 1 GB after cleanup: stop');
 });
 
+test('low disk on another filesystem: "/" is reported, never cleaned; a low clone root is cleaned and re-checked', () => {
+  const logged: string[] = []; let cleaned = 0;
+  const note = diskNote(['/mnt/data/clones', '/'], { minFreeGb: 3, stopFreeGb: 1, canClean: p => p !== '/' },
+    p => p === '/' ? 0.5 : 50, () => { cleaned++; return []; }, lines => logged.push(...lines));
+  assert.equal(cleaned, 0, 'cleanup is not run for a path it cannot free');
+  assert.match(note ?? '', /0\.5 GB free on \/, under the 1 GB floor/);
+  assert.match(note ?? '', /board clones live on another filesystem/);
+  assert.deepEqual([...logged], []);
+  let gb = 2.5;
+  const ok = diskNote(['/mnt/data/clones'], { minFreeGb: 3, stopFreeGb: 1, canClean: () => true }, () => gb,
+    () => { cleaned++; gb = 4; return ['clone freed']; }, lines => logged.push(...lines));
+  assert.equal(ok, undefined); assert.equal(cleaned, 1); assert.deepEqual(logged, ['clone freed']);
+});
+
 function watch(board: Board, live: Map<string, { updated: number; state: string }>, now: () => number, limit: (task?: Task) => ReturnType<Spend['check']> = () => undefined) {
   const stopped: string[] = [];
   const children = { live: (id: string) => live.has(id) ? { updated: live.get(id)!.updated, info: { state: live.get(id)!.state } } : undefined,

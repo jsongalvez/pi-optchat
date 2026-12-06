@@ -67,11 +67,15 @@ export class Workspaces {
     this.board().do('system', { type: 'notice', task: task.id, text: `Integration of ${task.id} stopped: ${note}` });
     throw new BoardRefusal(`Not landed: ${note}`);
   }
+  /** Deletes every attempt clone of a landed task: none is needed once its work is in what was pushed. */
+  private dropClones(task: Task) {
+    for (const a of task.attempts) if (a.clone?.startsWith(this.options.root + '/')) rmSync(a.clone, { recursive: true, force: true });
+  }
   private async land(task: Task): Promise<string> {
     const board = this.board(), now = board.state.tasks.get(task.id);
     if (!now || now.state !== 'accepted') throw new BoardRefusal(`${task.id} is not accepted.`);
     if (now.landed) return `${task.id} already landed at ${now.landed}.`;
-    const e = now.evidence, attempt = now.attempts.at(-1);
+    const e = now.evidence;
     if (e?.kind !== 'commit') throw new BoardRefusal(`${task.id} has no commit to land.`);
     const source = this.source(now);
     // A task recorded without a destination gets it from the repository's tracked upstream, the way creation does; none: refused.
@@ -94,7 +98,7 @@ export class Workspaces {
       if (present) {
         board.do('system', { type: 'landed', task: task.id, sha: present,
           reason: present === e.sha ? `commit already on ${remote}/${branch}` : `same patch as ${e.sha} already on ${remote}/${branch}` });
-        if (attempt?.clone?.startsWith(this.options.root)) rmSync(attempt.clone, { recursive: true, force: true });
+        this.dropClones(now);
         return `${task.id} was already on ${remote}/${branch}: recorded as landed at ${present.slice(0, 10)}; nothing merged or pushed.`;
       }
       if (tryGit(dir, 'merge', '-q', '--no-ff', '--no-edit', '-m', `swarm: land ${task.id} (${task.title})`, e.sha) === undefined) {
@@ -117,8 +121,8 @@ export class Workspaces {
       if (tryGit(dir, 'push', '-q', url, `HEAD:refs/heads/${branch}`) === undefined)
         this.block(now, `the push to ${remote}/${branch} was rejected (the target moved?); integrate again to land it on the new target. The worker clone is kept.`);
       board.do('system', { type: 'landed', task: task.id, sha: head });
-      // The worker's clone goes only now: its commit is in what was pushed.
-      if (attempt?.clone && tryGit(dir, 'merge-base', '--is-ancestor', e.sha, head) !== undefined && attempt.clone.startsWith(this.options.root)) rmSync(attempt.clone, { recursive: true, force: true });
+      // The worker clones go only now: the accepted commit is in what was pushed.
+      if (tryGit(dir, 'merge-base', '--is-ancestor', e.sha, head) !== undefined) this.dropClones(now);
       return `Landed ${task.id} on ${remote}/${branch} at ${head.slice(0, 10)} (${files.length} files).`;
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }

@@ -27,13 +27,20 @@ export function cleanJunk(state: BoardState, root: string, now: number, { fs = r
 export const logFreed = (boardDir: string, lines: string[], at = new Date()) => appendFileSync(join(boardDir, 'cleanup.log'), lines.map(l => `${at.toISOString()} ${l}\n`).join(''));
 
 /** Why a new run or clone may not go ahead on disk now; undefined when it may. Under `minFreeGb` it cleans first (and calls
- * `logFreed`); only still under `stopFreeGb` after that does it refuse. */
-export function diskNote(paths: string[], o: { minFreeGb: number; stopFreeGb: number }, free: (path: string) => number, cleanup: () => string[], logFreed: (lines: string[]) => void = () => {}): string | undefined {
+ * `logFreed`); only still under `stopFreeGb` after that does it refuse. A path cleanup cannot free (`canClean(path)` false, such
+ * as '/' while the clones are on /mnt/data) is never cleaned for: cleaning elsewhere frees nothing there, so it is refused under
+ * `stopFreeGb` with a note saying so. */
+export function diskNote(paths: string[], o: { minFreeGb: number; stopFreeGb: number; canClean?: (path: string) => boolean }, free: (path: string) => number, cleanup: () => string[], logFreed: (lines: string[]) => void = () => {}): string | undefined {
+  const canClean = o.canClean ?? (() => true);
   let cleaned = false;
   for (const path of paths) {
     let gb = free(path);
-    if (gb < o.minFreeGb && !cleaned) { cleaned = true; const lines = cleanup(); logFreed(lines.length ? lines : ['nothing of its own to delete']); gb = free(path); }
-    if (gb < o.stopFreeGb) return `${gb.toFixed(1)} GB free on ${path} after cleaning its own junk, under the ${o.stopFreeGb} GB floor.`;
+    if (canClean(path)) {
+      if (gb < o.minFreeGb && !cleaned) { cleaned = true; const lines = cleanup(); logFreed(lines.length ? lines : ['nothing of its own to delete']); gb = free(path); }
+      if (gb < o.stopFreeGb) return `${gb.toFixed(1)} GB free on ${path} after cleaning its own junk, under the ${o.stopFreeGb} GB floor.`;
+    } else if (gb < o.stopFreeGb) {
+      return `${gb.toFixed(1)} GB free on ${path}, under the ${o.stopFreeGb} GB floor (board clones live on another filesystem).`;
+    }
   }
   return undefined;
 }

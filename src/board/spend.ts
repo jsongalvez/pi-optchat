@@ -7,6 +7,8 @@
  * price counts as unpriced, never as zero. Shared subscription quota is one reading per subscription service, shown beside the
  * swarm, never split across tasks; a run is gated by its own model's service only. */
 import { execFileSync } from 'node:child_process';
+import { existsSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import type { UsageEntry } from '../usage.ts';
 import type { Board } from './board.ts';
@@ -24,6 +26,10 @@ const zero = (): Spent => ({ usd: 0, tokens: 0, cacheRead: 0, unknown: 0 });
 /** A quota reading and when it was taken: either one plain percent for everything, or each window's percent by
  * '<service>.<window>' (a service is a subscription, such as claude; settings.quotaServices maps a model provider to it). */
 export type QuotaReading = { at: string } & ({ percent: number; windows?: undefined } | { percent?: undefined; windows: Record<string, number> });
+/** The nearest existing ancestor of path: a path that does not exist yet lives on its parent's filesystem. */
+const nearestExisting = (path: string) => { let at = resolve(path); while (!existsSync(at)) at = resolve(at, '..'); return at; };
+/** The device holding path (or its nearest existing parent), or undefined when it cannot be read. */
+const deviceOf = (path: string): number | undefined => { try { return statSync(nearestExisting(path)).dev; } catch { return undefined; } };
 /** Runs the quota command (it prints JSON with 'percent' or 'windows': { name: { percent } }, and 'ts'); undefined if unreadable. */
 export function readQuota(command: string): QuotaReading | undefined {
   try {
@@ -88,7 +94,10 @@ export class Spend {
   check(task: Task | undefined, { starting = false, provider, free = false }: { starting?: boolean; provider?: string; free?: boolean } = {}): Block | undefined {
     const s = this.settings();
     if (starting) {
-      const note = diskNote([s.cloneRoot, '/'], { minFreeGb: s.minFreeGb, stopFreeGb: s.stopFreeGb }, this.disk.free ?? freeGb, this.disk.cleanup ?? (() => cleanJunk(this.board().state, s.cloneRoot, Date.now())), this.disk.logFreed);
+      // Cleanup only ever frees the clone root's own filesystem; a low '/' on another device is reported, never "cleaned".
+      const cloneDevice = deviceOf(s.cloneRoot);
+      const canClean = (path: string) => cloneDevice !== undefined && deviceOf(path) === cloneDevice;
+      const note = diskNote([s.cloneRoot, '/'], { minFreeGb: s.minFreeGb, stopFreeGb: s.stopFreeGb, canClean }, this.disk.free ?? freeGb, this.disk.cleanup ?? (() => cleanJunk(this.board().state, s.cloneRoot, Date.now())), this.disk.logFreed);
       if (note) return { reason: 'disk', note };
     }
     if (s.quotaCommand && !free) { // A verified free opencode run uses no subscription: only disk and the board's own caps apply.
