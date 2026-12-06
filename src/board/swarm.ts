@@ -20,7 +20,7 @@ import { leadTool, relayTool, reviewerTools, workerTools } from './tools.ts';
 import type { Delivery, Task } from './types.ts';
 import { RELAY_RULES, reviewerBrief, workerBrief } from './prompts.ts';
 import { readSettings, reviewerChoice, ROLE_DEFAULT, roleChoice } from './settings.ts';
-import { appendReceipt, appendRunLog, assertListed, freeLimitHit, freeOpencodeId, OPENCODE_PREFIX, parseReviewVerdict, parseTokens, readReceipts, startOpencode, type Live } from './opencode.ts';
+import { appendReceipt, appendRunChunk, appendRunLog, assertListed, freeLimitHit, freeOpencodeId, OPENCODE_PREFIX, parseReviewVerdict, parseTokens, readReceipts, startOpencode, type Live } from './opencode.ts';
 import { containedSha, repoPath } from './destination.ts';
 import { buildEvidence, tryGit } from './evidence.ts';
 import { COVERAGE, gatedRuntime, providerOf, Spend, type Block } from './spend.ts';
@@ -81,6 +81,8 @@ export class Swarm {
   readonly opencodeLive = new Map<string, Live>();
   /** freeOnly pins already logged by this swarm, so a paid pin is said once, never run (settings.ts). */
   private readonly freeOnlyLogged = new Set<string>();
+  /** Free runs whose output is already reaching their per-run log as it arrives (logStream); their end must not log it twice. */
+  private readonly loggedRuns = new Set<string>();
   settings() { return readSettings(this.dir); }
   /** The task a run's spend counts toward; the relay's runs and its summaries count toward the swarm as '(orchestrator)'. */
   private runTask(run: string) {
@@ -277,7 +279,7 @@ export class Swarm {
     board.do('orchestrator', { type: 'claim', task: task.id, ...space });
     const name = `oc-${task.id}#${n}`;
     try {
-      const { live, done } = startOpencode(id, chosen.thinking ?? 'max', workerBrief(board.state.tasks.get(task.id)!, brief, true), space.clone);
+      const { live, done } = startOpencode(id, chosen.thinking ?? 'max', workerBrief(board.state.tasks.get(task.id)!, brief, true), space.clone, this.logStream(name));
       this.opencodeLive.set(name, live);
       board.do('system', { type: 'bind', task: task.id, attempt: n, run: name });
       this.watchOpencode(done, task.id, n, name, `${OPENCODE_PREFIX}${id}`);
@@ -293,9 +295,25 @@ export class Swarm {
   }
   /** A finished headless run's stdout, kept in the shared per-run log (workers and reviewers alike); a logging failure never costs the verdict or submission. */
   private logRun(name: string, out: string) { try { appendRunLog(this.dir, name, out); } catch (e) { this.deps.warn(`run log ${name}: ${String(e)}`); } }
+  /** The arriving-output sink for one free run: bounded like the in-memory buffer (8 MB), appended to its per-run log as
+   * chunks land so Enter-to-Watch can follow it live; the run is marked logged so its end does not write the buffer again. */
+  private logStream(name: string) {
+    let bytes = 0;
+    return (chunk: string) => {
+      if (bytes >= 8_000_000) return;
+      const piece = chunk.slice(0, 8_000_000 - bytes); bytes += piece.length;
+      try { appendRunChunk(this.dir, name, piece); this.loggedRuns.add(name); } catch (e) { this.deps.warn(`run log ${name}: ${String(e)}`); }
+    };
+  }
+  /** At a free run's end: its output is already in the log as it arrived; only a run that never streamed (it died before
+   * its first chunk, say) has its buffered output written whole here, so nothing a run said is lost either way. */
+  private finishRunLog(name: string, out: string) {
+    if (this.loggedRuns.delete(name)) return;
+    this.logRun(name, out);
+  }
   private opencodeEnded(taskId: string, n: number, name: string, model: string, r: { code: number | null; out: string }) {
     this.opencodeLive.delete(name);
-    this.logRun(name, r.out);
+    this.finishRunLog(name, r.out);
     const board = this.open(), task = board.state.tasks.get(taskId), attempt = task?.attempts[n - 1];
     appendReceipt(this.dir, { task: taskId, attempt: n, model, tier: 'free', usd: 0, tokens: parseTokens(r.out), exit: r.code, at: board.date().toISOString() });
     if (!task || !attempt || (attempt.state !== 'running' && attempt.state !== 'silent')) return; // fenced or cancelled meanwhile: nothing it did counts
@@ -347,7 +365,7 @@ export class Swarm {
     const name = `oc-review-${task.id}#${n}`, model = `${OPENCODE_PREFIX}${id}`;
     const prompt = [reviewerBrief(task, d.text, true),
       ...retry ? ['This is a retry: your previous run ended without a parseable verdict line. End with exactly one last line of JSON: {"verdict":"pass","reason":"..."} or {"verdict":"send_back","reason":"..."}.'] : []].join('\n\n');
-    const { live, done } = startOpencode(id, chosen.thinking ?? 'max', prompt, cwd);
+    const { live, done } = startOpencode(id, chosen.thinking ?? 'max', prompt, cwd, this.logStream(name));
     this.opencodeLive.set(name, live);
     void done.then(r => { if (!this.closed) return this.opencodeReviewerEnded(task, n, name, model, chosen, r, retry, d, cwd); }).catch(e => { if (!this.closed) this.deps.warn(`opencode reviewer end: ${String(e)}`); });
   }
@@ -356,7 +374,7 @@ export class Swarm {
    * one retry on the free route, then escalate (a free-limit fallback to Pi only for an unpinned reviewer, above). */
   private async opencodeReviewerEnded(task0: Task, n: number, name: string, model: string, chosen: { model: string; thinking?: string }, r: { code: number | null; out: string }, retry: boolean, d: Pick<Delivery, 'id' | 'text'>, cwd: string) {
     this.opencodeLive.delete(name);
-    this.logRun(name, r.out);
+    this.finishRunLog(name, r.out);
     const board = this.open(), task = board.state.tasks.get(task0.id);
     appendReceipt(this.dir, { task: task0.id, attempt: n, model, tier: 'free', usd: 0, tokens: parseTokens(r.out), exit: r.code, at: board.date().toISOString() });
     if (!task || current(task)?.n !== n || task.state !== 'submitted') return; // settled or superseded meanwhile: nothing it said counts

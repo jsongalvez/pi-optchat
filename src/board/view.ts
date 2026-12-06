@@ -1,6 +1,7 @@
 /** The owner's swarm board, laid out like agy's: one header line (done/total, blocked, spend, each service's usage), owner to-dos
  * and problems right under it, then one line per task (status dot, title, model, what it is doing now, run time, cost). Finished and
- * cancelled tasks hide behind a key; Enter opens a task's details (its ID, goal, latest report, commits, spend), Esc goes back.
+ * cancelled tasks hide behind a key; Enter watches the selected run read-only (a Rex pane beside the board when Rex is present,
+ * else this in-board view; watch.ts), d opens its details (ID, goal, latest report, commits, spend), Esc/q returns to the same row.
  * The same lines serve Alt+S, /optchat swarm as text, the Rex tab (scripts/swarm-status.ts) and, cut to one line, the row under the
  * prompt. Read-only; IDs, attempts and hashes appear only in details. Color marks only status and problems. */
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
@@ -173,7 +174,11 @@ export function liveActivity(live: { tools: Map<string, { name: string }>; strea
   return tools.length ? tools.join(', ') : live.streaming ? 'writing' : 'thinking';
 }
 
-export interface ViewOptions { view: () => BoardView; subscribe: (redraw: () => void) => () => void; rows: () => number; redraw: () => void; done: () => void; color: Color; activity?: Activity }
+export interface ViewOptions { view: () => BoardView; subscribe: (redraw: () => void) => () => void; rows: () => number; redraw: () => void; done: () => void; color: Color; activity?: Activity;
+  /** The in-board watch fallback: the pinned run's lines (header first), decoded and control-stripped (watch.ts). */
+  watch?: (task: TaskRow, run: string | undefined) => string[];
+  /** Tries to open the watch beside the board (a Rex pane) at the board's last width; true means it opened and the board stays as it is. */
+  watchPane?: (task: TaskRow, run: string | undefined, width: number) => boolean }
 
 export class BoardScreen implements Component, Focusable {
   focused = true;
@@ -181,6 +186,10 @@ export class BoardScreen implements Component, Focusable {
   private scroll = 0;
   private showFinished = false;
   private detail: string | undefined;
+  /** The watched run, pinned when Enter was pressed: a later attempt on the same task never takes the view over. */
+  private watch: { task: string; run: string | undefined } | undefined;
+  private follow = true;
+  private lastWidth = 100;
   private ended = false;
   private readonly stop: () => void;
   private readonly timer: ReturnType<typeof setInterval>;
@@ -194,8 +203,17 @@ export class BoardScreen implements Component, Focusable {
   private read(): BoardView | Error { try { return this.o.view(); } catch (error) { return error instanceof Error ? error : new Error(String(error)); } }
   handleInput(data: string) {
     if (matchesKey(data, 'ctrl+c') || matchesKey(data, 'alt+s')) return this.finish();
+    if (this.watch) {
+      // Read-only: scrolling and leaving are all the keys do here; nothing types into, starts or moves a run from the watch.
+      if (matchesKey(data, 'escape') || data === 'q') { this.watch = undefined; this.follow = true; this.scroll = 0; }
+      else if (matchesKey(data, 'down')) this.scroll++;
+      else if (matchesKey(data, 'up')) { this.follow = false; this.scroll = Math.max(0, this.scroll - 1); }
+      else if (matchesKey(data, 'pageDown')) this.scroll += 10;
+      else if (matchesKey(data, 'pageUp')) { this.follow = false; this.scroll = Math.max(0, this.scroll - 10); }
+      return this.o.redraw();
+    }
     if (this.detail) {
-      if (matchesKey(data, 'escape') || matchesKey(data, 'left') || matchesKey(data, 'backspace')) { this.detail = undefined; this.scroll = 0; }
+      if (matchesKey(data, 'escape') || data === 'q' || matchesKey(data, 'left') || matchesKey(data, 'backspace')) { this.detail = undefined; this.scroll = 0; }
       else if (matchesKey(data, 'down')) this.scroll++;
       else if (matchesKey(data, 'up')) this.scroll = Math.max(0, this.scroll - 1);
       return this.o.redraw();
@@ -206,19 +224,42 @@ export class BoardScreen implements Component, Focusable {
     else if (matchesKey(data, 'up')) this.selected = Math.max(0, this.selected - 1);
     else if (matchesKey(data, 'pageDown')) this.selected = Math.min(this.selected + 10, Math.max(0, shown.length - 1));
     else if (matchesKey(data, 'pageUp')) this.selected = Math.max(0, this.selected - 10);
-    else if (matchesKey(data, 'return') && shown[this.selected]) { this.detail = shown[this.selected].id; this.scroll = 0; }
+    else if (matchesKey(data, 'return') && shown[this.selected]) {
+      const task = shown[this.selected];
+      // Beside the board when a Rex pane opens there; the in-board watch otherwise. Either way the run is pinned as it was.
+      if (!this.o.watchPane?.(task, task.run, this.lastWidth)) { this.watch = { task: task.id, run: task.run }; this.follow = true; this.scroll = 0; }
+    }
+    else if (data === 'd' && shown[this.selected]) { this.detail = shown[this.selected].id; this.scroll = 0; }
     else if (data === 'f') { this.showFinished = !this.showFinished; this.selected = 0; }
     this.o.redraw();
   }
   render(width: number): string[] {
+    this.lastWidth = width;
     const { color } = this.o, view = this.read(), height = Math.max(4, Math.floor(this.o.rows() * 0.85) - 2);
     if (view instanceof Error) return [color('error', `Board unreadable: ${view.message}`), color('dim', 'Esc close')].map(l => truncateToWidth(l, width));
     const options = { width, color, activity: this.o.activity, showFinished: this.showFinished };
+    if (this.watch) {
+      const watched = view.tasks.find(t => t.id === this.watch!.task);
+      if (watched) {
+        // The board header and the selected row stay visible above the run (the narrow fallback), whatever the width.
+        const top = [...header(view, width, color), taskLine(watched, view, { ...options, mark: true }), ''];
+        const content = this.o.watch ? this.o.watch(watched, this.watch.run)
+          : [`Watch ${watched.title} · ${this.watch.run ?? 'not started'}`, '', this.watch.run ? 'No transcript source is attached to this board.' : 'Not started — this row has no run to watch yet.'];
+        const body = [...top, ...content].map(l => truncateToWidth(l, width));
+        const room = Math.max(1, height - 1);
+        if (this.follow) this.scroll = Math.max(0, body.length - room);
+        this.scroll = Math.min(this.scroll, Math.max(0, body.length - room));
+        if (this.scroll >= body.length - room) this.follow = true;
+        const footer = ` ↑↓ scroll${this.follow ? ' · following' : ' · paused (↓ to end)'} · Esc/q back`;
+        return [...body.slice(this.scroll, this.scroll + room), color('dim', truncateToWidth(footer, width))];
+      }
+      this.watch = undefined;
+    }
     const task = this.detail && view.tasks.find(t => t.id === this.detail);
     if (task) {
       const body = detailLines(task, view, options);
       this.scroll = Math.min(this.scroll, Math.max(0, body.length - height));
-      return [...body.slice(this.scroll, this.scroll + height), color('dim', truncateToWidth(' ↑↓ scroll · Esc back', width))];
+      return [...body.slice(this.scroll, this.scroll + height), color('dim', truncateToWidth(' ↑↓ scroll · Esc/q back', width))];
     }
     this.detail = undefined;
     const shown = visibleTasks(view, this.showFinished), hidden = view.tasks.filter(isFinished).length;
@@ -230,12 +271,12 @@ export class BoardScreen implements Component, Focusable {
     if (this.selected < this.scroll) this.scroll = this.selected;
     if (this.selected >= this.scroll + room) this.scroll = this.selected - room + 1;
     this.scroll = Math.min(this.scroll, Math.max(0, rows.length - room));
-    const keys = ` ↑↓ select · Enter details · f ${this.showFinished ? 'Hide finished' : `Show finished (${hidden})`} · Esc close`;
+    const keys = ` ↑↓ select · Enter watch · d details · f ${this.showFinished ? 'Hide finished' : `Show finished (${hidden})`} · Esc close`;
     return [...top, ...rows.slice(this.scroll, this.scroll + room), color('dim', truncateToWidth(keys, width))];
   }
 }
 
-export function showBoard(ctx: ExtensionContext, o: Pick<ViewOptions, 'view' | 'subscribe' | 'activity'>) {
+export function showBoard(ctx: ExtensionContext, o: Pick<ViewOptions, 'view' | 'subscribe' | 'activity' | 'watch' | 'watchPane'>) {
   return ctx.ui.custom<void>((tui, theme, _keys, done) => new BoardScreen({ ...o, rows: () => tui.terminal.rows, redraw: () => tui.requestRender(), done: () => done(undefined),
     color: (tone, text) => theme.fg(tone as never, text) }));
 }

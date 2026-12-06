@@ -48,6 +48,7 @@ import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { boardDirectory } from './board/board.ts';
 import { leadTool } from './board/tools.ts';
 import { boardLines, liveActivity, mountSwarmRow, showBoard } from './board/view.ts';
+import { openRexWatch, watchLinesForRun } from './board/watch.ts';
 import { readSettings, relayChoice } from './board/settings.ts';
 import { Workspaces } from './board/workspace.ts';
 
@@ -763,7 +764,14 @@ export default function optchat(pi: ExtensionAPI) {
       const board = a.swarm.open();
       // Without the full screen, the same lines as text (finished included, as there is no key to show them).
       if (ctx.mode !== 'tui') { ctx.ui.notify(boardLines(a.swarm.view(), { width: 120, showFinished: true }).join('\n'), 'info'); return; }
-      await showBoard(ctx, { view: () => a.swarm.view(), subscribe: redraw => board.subscribe(() => redraw()), activity: run => liveActivity(a.children.live(run)) });
+      await showBoard(ctx, { view: () => a.swarm.view(), subscribe: redraw => board.subscribe(() => redraw()), activity: run => liveActivity(a.children.live(run)),
+        // Enter-to-Watch, read-only both ways: a Rex pane beside the board when this Pi's own session has a watcher attached
+        // (watch.ts; its follower only reads files), else the in-board view — Pi lines from the transcript this process
+        // already holds, free lines from the run's log file. Neither path attaches, sends, resumes or restarts anything.
+        watchPane: (task, run, width) => !!run && openRexWatch({ profileDirectory: a.dir, run, label: `${task.id} watch`, width }),
+        watch: (task, run) => watchLinesForRun({ task, run, boardDir: a.swarm.dir,
+          live: run ? run.startsWith('oc-') ? a.swarm.opencodeLive.has(run) : !!a.children.live(run) : undefined,
+          ...run && !run.startsWith('oc-') ? { piMessages: a.children.transcript(run), role: a.children.history.records.get(run)?.board?.role } : {} }) });
     } catch (error) { ctx.ui.notify(errorText(error), 'error'); }
   };
   pi.registerShortcut(SWARM_KEY, { description: 'Swarm board: who owes what, problems first', handler: ctx => openBoard(ctx) });
