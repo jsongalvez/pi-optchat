@@ -12,6 +12,8 @@ export interface TaskRow {
   /** For the owner's views (view.ts): the worker's model, the goal, how many attempts, when work first started and last moved, the
    * newest thing that happened to it, the latest review or worker note, and the commits it produced. */
   model?: string; goal: string; attempts: number; started?: string; updated?: string; news?: { at: string; text: string };
+  /** A headless opencode run's live progress (its newest stdout JSON event), filled by the swarm for its view; absent for Pi runs. */
+  activity?: string;
   report?: string; commits: string[];
 }
 export interface BoardView {
@@ -77,7 +79,7 @@ export function projection(state: BoardState, now: Date): BoardView {
       : `${told.text}: ${told.body.replace(/^\S+#\d+ review: (pass|send_back)\. /, '')}`;
     const e = task.evidence, commits = [...e?.kind === 'commit' ? [`${e.sha} (${e.files.length} files in ${e.repo})`] : [], ...task.landed ? [`landed ${task.landed}`] : []];
     const problem = task.state === 'blocked' ? `blocked (${task.blocked?.reason}): ${task.blocked?.note}`
-      : a?.state === 'paused' ? `paused: ${a.pause?.service} 5h meter near its limit; resumes after the reset` : a?.state === 'silent' ? `no progress since ${a.progress}` : undefined;
+      : a?.state === 'paused' ? a.pause?.until ? `paused: opencode free limit; probes again at ${a.pause.until}` : `paused: ${a.pause?.service} 5h meter near its limit; resumes after the reset` : a?.state === 'silent' ? `no progress since ${a.progress}` : undefined;
     return { id: task.id, title: task.title, ...task.words ? { words: task.words } : {}, state: task.state, ...a ? { attempt: `#${a.n}`, attemptState: a.state, ...a.run ? { run: a.run } : {} } : {},
       owes: owes(state, task), since: a?.progress ?? '', ...evidenceText(task) ? { evidence: evidenceText(task) } : {},
       ...task.blocked ? { blocked: `${task.blocked.reason}: ${task.blocked.note}` } : {}, ...task.landed ? { landed: task.landed } : {}, ...task.landedReason ? { landedReason: task.landedReason } : {}, ...problem ? { problem } : {},

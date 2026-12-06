@@ -49,7 +49,7 @@ export function doing(t: TaskRow, view: BoardView, o: { activity?: Activity; now
   const [reason = '', ...rest] = (t.blocked ?? '').split(': '), note = rest.join(': ');
   switch (t.state) {
     case 'queued': return t.owes.startsWith('waits for ') ? `waits for ${t.owes.slice(10).split(', ').map(titleOf(view)).join(', ')}` : 'waiting to start';
-    case 'claimed': return (t.run && o.activity?.(t.run)) ?? 'working';
+    case 'claimed': return (t.run && o.activity?.(t.run)) ?? t.activity ?? 'working';
     case 'submitted': return 'waiting for review';
     case 'reviewed': return 'review passed, waiting to be accepted';
     case 'sent_back': return t.report?.startsWith('review sent') ? 'sent back by review, waiting for a new try' : 'stopped, waiting for a new try';

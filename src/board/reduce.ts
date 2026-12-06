@@ -14,7 +14,7 @@ export type Command =
   | { type: 'close_legacy' }
   | { type: 'hold'; words: string }
   | { type: 'go'; words: string }
-  | { type: 'pause'; task: string; attempt: number; service: string; note: string }
+  | { type: 'pause'; task: string; attempt: number; service: string; note: string; until?: string }
   | { type: 'resume'; task: string; attempt: number }
   | { type: 'create'; task: TaskSpec }
   | { type: 'claim'; task: string; base?: string; clone?: string }
@@ -144,7 +144,8 @@ export function plan(state: BoardState, actor: Actor, cmd: Command, at: string, 
       if (!task || !attempt || attempt !== current(task)) return no(`No current attempt ${cmd.task}#${cmd.attempt}.`);
       if (cmd.type === 'pause') {
         if (attempt.state !== 'running' && attempt.state !== 'silent') return no(`Attempt ${cmd.task}#${cmd.attempt} is ${attempt.state}; only a live one pauses.`);
-        return ok(() => { attempt.state = 'paused'; attempt.pause = { service: cmd.service, note: cmd.note, since: at }; });
+        if (cmd.until && !(text(cmd.until) && Number.isFinite(Date.parse(cmd.until)))) return no('A pause-until needs an ISO time.');
+        return ok(() => { attempt.state = 'paused'; attempt.pause = { service: cmd.service, note: cmd.note, since: at, ...cmd.until ? { until: cmd.until } : {} }; });
       }
       if (attempt.state !== 'paused') return no(`Attempt ${cmd.task}#${cmd.attempt} is ${attempt.state}, not paused.`);
       return ok(() => { attempt.state = 'running'; attempt.progress = at; delete attempt.pause; });

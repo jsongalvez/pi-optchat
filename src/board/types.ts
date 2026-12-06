@@ -43,8 +43,8 @@ export interface Attempt {
   n: number; state: AttemptState; started: string; progress: string;
   /** The Children run doing it, once started. */
   run?: string; base?: string; clone?: string;
-  /** Set while paused: the service whose 5h meter is near its limit, and since when. */
-  pause?: { service: string; note: string; since: string };
+  /** Set while paused: the service whose 5h meter is near its limit (or the opencode free limit), since when, and, for a free-limit pause, when the board probes again (`until`). */
+  pause?: { service: string; note: string; since: string; until?: string };
 }
 export interface Review { verdict: 'pass' | 'send_back'; reason: string; by: Actor; at: string }
 export interface Task {

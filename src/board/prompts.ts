@@ -15,7 +15,8 @@ export function workerBrief(task: Task, brief: string, headless = false) {
     ...task.skill ? [`Method: open the skill ${task.skill} and follow it.`] : [],
     ...a.clone ? [`Your own clone is ${a.clone} at base ${a.base}. Work and commit there (git add, git commit); never push, and never touch other checkouts.`,
       `You may change: ${task.owned.join(', ') || 'anything in the clone'}.${task.derived.length ? ` Regenerated at integration (do not hand-edit): ${task.derived.join(', ')}.` : ''}`] : [],
-    ...headless ? ['When done, commit your work in your clone and finish with a one-line summary. The board submits your latest commit itself; you have no board tools. Empty commits are refused.'] : [
+    ...headless ? ['Web search is unavailable in headless opencode runs: there is no one to approve a Web Search permission prompt, and stopping to ask for one ends the run. Do not use web search or any browser/search tool; work only with local files and commands in the clone.',
+      'When done, commit your work in your clone and finish with a one-line summary. The board submits your latest commit itself; you have no board tools. Empty commits are refused.'] : [
     'When done, call board_submit with your evidence (a commit, a file you wrote, or a no-change verdict with its reason). Empty commits are refused. tell_parent reaches the orchestrator; board_ask asks another live task\'s worker. You cannot assign work, change budgets or approve anything.'],
   ].join('\n\n');
 }

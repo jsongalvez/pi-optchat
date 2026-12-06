@@ -57,7 +57,7 @@ export const leadTool = (get: () => Swarm) => tool({ name: 'swarm', label: 'Swar
       case 'task': said(); board.do('lead', { type: 'create', task: taskSpec(swarm, a) }); swarm.kick(); return `Task ${a.task} is on the board; the orchestrator takes it from here.`;
       case 'accept': board.do('lead', { type: 'accept', task: a.task }); swarm.kick(); return `${a.task} accepted.`;
       case 'send_back': board.do('lead', { type: 'send_back', task: a.task, reason: a.reason }); return `${a.task} sent back.`;
-      case 'cancel': board.do('lead', { type: 'cancel', task: a.task, reason: a.reason }); swarm.kick(); return `${a.task} cancelled.`;
+      case 'cancel': return swarm.cancelTask(a.task, a.reason ?? '', 'lead');
       case 'hold': case 'go': said(); board.do('lead', { type: a.action, words: a.words }); swarm.kick(); return a.action === 'hold' ? 'The swarm is on hold; nothing new starts until his go.' : 'Hold lifted.';
       case 'resolve': board.do('lead', { type: 'resolve', todo: a.todo, note: a.reason }); return `To-do ${a.todo} resolved.`;
       case 'mark_landed': return swarm.markLanded(a.task, a.reason ?? '', 'lead', a.sha ?? a.landed_sha);
@@ -78,7 +78,7 @@ export const relayTool = (swarm: Swarm) => tool({ name: 'board', label: 'Swarm b
       case 'start': return swarm.startWorker(a.task, a.brief ?? '', { model: a.worker_model, thinking: a.worker_thinking });
       case 'accept': board.do('orchestrator', { type: 'accept', task: a.task }); return `${a.task} accepted.`;
       case 'send_back': board.do('orchestrator', { type: 'send_back', task: a.task, reason: a.reason }); return `${a.task} sent back; start it again with a better brief, or cancel.`;
-      case 'cancel': board.do('orchestrator', { type: 'cancel', task: a.task, reason: a.reason }); return `${a.task} cancelled.`;
+      case 'cancel': return swarm.cancelTask(a.task, a.reason ?? '', 'orchestrator');
       case 'guide': board.do('orchestrator', { type: 'guide', task: a.task, text: a.text }); swarm.kick(); return 'Sent.';
       case 'escalate': board.do('orchestrator', { type: 'escalate', text: a.text, task: a.task }); swarm.kick(); return 'Escalated to the lead.';
       case 'todo': board.do('orchestrator', { type: 'todo', text: a.text, task: a.task }); return 'Added to the owner\'s to-dos.';

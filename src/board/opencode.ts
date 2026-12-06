@@ -67,7 +67,43 @@ export function parseReviewVerdict(output: string): ReviewVerdict | undefined {
   return fromText(texts.join('')) ?? fromText(output);
 }
 /** Whether a free run's output (or its exit 429) says the free tier is unavailable: rate-limited runs fall back as the caller decides. */
-export const freeLimitHit = (output: string, code: number | null) => code === 429 || /rate[\s-]?limit|too many requests|free[^\n]{0,24}limit|limit[^\n]{0,24}free|quota exceeded|(?:http|status|error)[^\n]{0,24}\b429\b|\b429\b[^\n]{0,24}(?:rate|limit|too many)/i.test(output);
+const FREE_LIMIT = /FreeUsageLimitError|rate[\s-]?limit|too many requests|free[^\n]{0,24}limit|limit[^\n]{0,24}free|quota exceeded|(?:http|status|error)[^\n]{0,24}\b429\b|\b429\b[^\n]{0,24}(?:rate|limit|too many)/i;
+const NON_ERROR_EVENTS = new Set(['text', 'reasoning', 'tool_use', 'tool_result', 'step_start', 'step_finish']);
+export function freeLimitHit(output: string, code: number | null): boolean {
+  if (code === 429) return true;
+  for (const line of output.split('\n')) {
+    let value: unknown;
+    try { value = JSON.parse(line); }
+    catch { if (code !== 0 && FREE_LIMIT.test(line)) return true; continue; }
+    if (value === null || typeof value !== 'object') continue;
+    const event = value as { type?: string; error?: unknown };
+    if (event.type && NON_ERROR_EVENTS.has(event.type)) continue;
+    const error = event.error;
+    if (event.type !== 'error' && typeof error !== 'string' && !(error && typeof error === 'object')) continue;
+    const payload = JSON.stringify(error ?? event);
+    if (FREE_LIMIT.test(payload) || /"(?:code|statusCode)"\s*:\s*(?:429\s*[,}]|"429")/i.test(payload)) return true;
+  }
+  return false;
+}
+/** How long before the board probes the free tier again after a 429, at most: retryAfterMs is honored, but never waited out whole. */
+export const FREE_LIMIT_PROBE_MAX_MS = 600_000;
+/** The server's retry delay in a 429's output (retryAfterMs, or a retry-after in seconds/minutes), in ms; undefined when it gave none. */
+export function parseRetryAfterMs(output: string): number | undefined {
+  const ms = output.match(/retryAfterMs["']?\s*[:=]\s*(\d+(?:\.\d+)?)/i) ?? output.match(/retry[-\s_]?after[-\s_]?ms["']?\s*[:=]\s*(\d+(?:\.\d+)?)/i);
+  if (ms) return Number(ms[1]);
+  const secs = output.match(/retryAfterSeconds["']?\s*[:=]\s*(\d+(?:\.\d+)?)/i);
+  if (secs) return Number(secs[1]) * 1000;
+  const text = output.match(/retry[-\s]?after\s+(\d+(?:\.\d+)?)\s*(milliseconds?|ms|seconds?|secs?|s|minutes?|mins?|m)\b/i);
+  if (!text) return undefined;
+  const n = Number(text[1]), unit = text[2].toLowerCase();
+  return unit === 'm' || unit.startsWith('min') ? n * 60_000 : unit === 's' || unit.startsWith('sec') ? n * 1000 : n;
+}
+/** Wait before probing again after a free-limit 429: the server's retryAfterMs capped at FREE_LIMIT_PROBE_MAX_MS, else 1m doubling to that cap. */
+export function freeLimitBackoffMs(output: string, consecutive = 0): number {
+  const retry = parseRetryAfterMs(output);
+  if (retry !== undefined && Number.isFinite(retry)) return Math.min(Math.max(retry, 0), FREE_LIMIT_PROBE_MAX_MS);
+  return Math.min(60_000 * 2 ** Math.min(Math.max(consecutive, 0), 4), FREE_LIMIT_PROBE_MAX_MS);
+}
 /** The per-run stdout log shared by free workers and reviewers: <boardDir>/opencode-runs/<run>.log (run names are sanitized). */
 export const runLogPath = (boardDir: string, run: string) => join(boardDir, 'opencode-runs', `${run.replace(/[^\w.-]+/g, '_')}.log`);
 export function appendRunLog(boardDir: string, run: string, out: string): string {
@@ -92,12 +128,44 @@ export function readReceipts(dir: string): Receipt[] {
   const f = join(dir, FILE);
   return existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as Receipt) : [];
 }
-export interface Live { proc: ChildProcess; updated: number; out: string }
-/** Starts the headless run in cwd. 'done' resolves with the exit code and the output (the process's own, so nothing is lost). */
+export interface Live {
+  proc: ChildProcess; updated: number; out: string;
+  /** Stdout JSON events seen (opencode --format json lines with a type): the headless run's progress signal, with the newest one's kind and time. */
+  events?: number; lastEvent?: string; lastEventAt?: number; startedAt?: number;
+}
+/** Whether the headless process itself is still running (not exited, not signalled). */
+export const opencodeAlive = (live: Live) => live.proc.exitCode === null && live.proc.signalCode === null;
+/** Kills the run's whole process group (started detached, so the group is its own): SIGTERM to the group, SIGKILL after a grace if any of it survives. */
+export function killOpencodeProcessGroup(live: Live, graceMs = 2_000) {
+  const proc = live.proc, pid = proc.pid;
+  const group = (signal: NodeJS.Signals) => {
+    if (pid) { try { process.kill(-pid, signal); return; } catch { /* no such group (or no group support): the leader alone */ } }
+    try { proc.kill(signal); } catch { /* already gone */ }
+  };
+  group('SIGTERM');
+  if (graceMs > 0) { const t = setTimeout(() => group('SIGKILL'), graceMs); t.unref(); }
+}
+/** Starts the headless run in cwd, detached as its own process group so a cancel can kill the group, not just the leader. 'done' resolves with the exit code and the output (the process's own, so nothing is lost). */
 export function startOpencode(id: string, variant: string, prompt: string, cwd: string, onData?: (chunk: string) => void): { live: Live; done: Promise<{ code: number | null; out: string }> } {
-  const proc = spawn('opencode', ['run', '-m', `${OPENCODE_PREFIX}${id}#${variant}`, '--format', 'json', '--auto', prompt], { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
-  const live: Live = { proc, updated: Date.now(), out: '' };
-  const take = (b: Buffer) => { live.updated = Date.now(); const s = b.toString(); if (live.out.length < 8_000_000) live.out += s; try { onData?.(s); } catch { /* a logging failure never costs the run */ } };
-  proc.stdout!.on('data', take); proc.stderr!.on('data', take);
+  const proc = spawn('opencode', ['run', '-m', `${OPENCODE_PREFIX}${id}#${variant}`, '--format', 'json', '--auto', prompt], { cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+  const live: Live = { proc, updated: Date.now(), out: '', events: 0, lastEventAt: 0, startedAt: Date.now() };
+  let buf = '';
+  const scan = (text: string) => {
+    buf += text;
+    let at: number;
+    while ((at = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, at); buf = buf.slice(at + 1);
+      if (!line.trimStart().startsWith('{')) continue;
+      try { const e = JSON.parse(line) as { type?: unknown }; if (e && typeof e === 'object' && typeof e.type === 'string') { live.events = (live.events ?? 0) + 1; live.lastEvent = e.type; live.lastEventAt = Date.now(); } } catch { /* not a JSON event line */ }
+    }
+  };
+  const take = (b: Buffer, stdout: boolean) => {
+    live.updated = Date.now();
+    const chunk = b.toString();
+    if (stdout) scan(chunk);
+    if (live.out.length < 8_000_000) live.out += chunk;
+    try { onData?.(chunk); } catch { /* a logging failure never costs the run */ }
+  };
+  proc.stdout!.on('data', b => take(b, true)); proc.stderr!.on('data', b => take(b, false));
   return { live, done: new Promise(res => { proc.on('error', e => res({ code: -1, out: live.out + String(e) })); proc.on('close', code => res({ code, out: live.out })); }) };
 }
