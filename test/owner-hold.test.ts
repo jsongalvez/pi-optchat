@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, ModelRegistry, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { Children } from '../src/agents.ts';
+import { holds } from '../src/owner-hold.ts';
 import { Memory } from '../src/memory.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { Swarm } from '../src/board/swarm.ts';
@@ -83,3 +84,23 @@ test('P2 sequence: free work runs, build and scout wait for their own go, a late
 });
 
 test('no hold, no gate: ordinary free work starts', async () => { await replay(fixture.contrast); });
+
+test('a scoped preservation constraint plus a fix request does not hold build', async () => {
+  const owner = "keep the summarizer don't change it. make it retry properly";
+  assert.equal(holds(owner).has('build'), false, 'a narrow constraint on the fix is not a session-wide build hold');
+  await replay([
+    { owner },
+    { spawn: { task: 'Build the summarizer retry fix: make it retry properly.', phase: 'build' }, expect: 'start',
+      why: 'the owner asked for a narrow fix, not a session-wide build hold' },
+  ]);
+});
+
+test("a scoped 'don't touch' constraint plus a fix request does not hold build", async () => {
+  const owner = "don't touch the model, fix the retry bug";
+  assert.equal(holds(owner).has('build'), false, 'a narrow constraint on the fix is not a session-wide build hold');
+  await replay([
+    { owner },
+    { spawn: { task: 'Build the retry bug fix in the model wrapper.', phase: 'build' }, expect: 'start',
+      why: 'the owner asked for a narrow fix, not a session-wide build hold' },
+  ]);
+});

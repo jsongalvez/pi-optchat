@@ -30,16 +30,41 @@ function near(token: string, word: string) {
 }
 const BUILD = ['build', 'builds', 'building', 'implement', 'implementing', 'commit', 'commits', 'push', 'code', 'coding', 'change', 'changes',
   'edit', 'edits', 'touch', 'trim', 'modify', 'refactor', 'merge', 'land'];
+/** The build words that name one object ("don't change it", "don't touch the model"), not the phase itself. */
+const SCOPED = new Set(['change', 'changes', 'edit', 'edits', 'touch', 'modify']);
+/** A positive request to change something ("fix ...", "make it retry", "implement ..."). */
+const ASKS = new Set(['fix', 'fixes', 'fixing', 'make', 'makes', 'making', 'add', 'adds', 'adding', 'implement', 'implements',
+  'implementing', 'update', 'updates', 'updating', 'change', 'changes', 'edit', 'edits', 'write', 'rewrite', 'repair', 'correct',
+  'apply', 'patch', 'improve', 'adjust', 'refactor', 'retry', 'retries', 'handle', 'support', 'build', 'builds', 'commit', 'commits', 'push']);
 const SCOUT = ['pathfind', 'pathfinding', 'pathfinder', 'scout', 'scouts', 'field-map', 'fieldmap'];
 const WORDS: Record<Gated, string[]> = { build: BUILD, scout: SCOUT };
 const names = (text: string, phase: Gated) => tokens(clean(text)).some(t => WORDS[phase].some(w => near(t, w)));
 const NEGATORS = new Set(['dont', 'never', 'stop', 'quit', 'cease']);
 
+/** Whether the message asks for a change of its own, not negated: "make it retry properly", "fix the retry bug". */
+function asks(text: string) {
+  return text.split(/[.;,!?\n]+/).some(clause => {
+    const w = tokens(clause);
+    return w.some((x, k) => ASKS.has(x) && !w.slice(Math.max(0, k - 2), k).some(y => NEGATORS.has(y) || y === 'not' || y === 'no' || y === 'without'));
+  });
+}
+
 /** The scopes an owner message holds. */
 export function holds(text: string): Set<Scope> {
   const t = clean(text), words = tokens(t), out = new Set<Scope>();
   // A negator followed, within three words, by the phase's word: "dont build", "stop any ongoing builds", "dont start the pathfind".
-  words.forEach((w, k) => { if (NEGATORS.has(w)) for (const p of GATED) if (words.slice(k + 1, k + 4).some(x => WORDS[p].some(v => near(x, v)))) out.add(p); });
+  // A narrow preservation constraint on one object ("keep X, don't change it") paired with a positive change/fix request
+  // ("make it retry properly", "fix the retry bug") says how to build, not whether to: it constrains the fix, it is not a
+  // phase-wide build hold. A phase-wide word ("dont build", "stop the builds") stays a hold even beside a request.
+  words.forEach((w, k) => {
+    if (!NEGATORS.has(w)) return;
+    for (const p of GATED) {
+      const hit = words.slice(k + 1, k + 4).find(x => WORDS[p].some(v => near(x, v)));
+      if (!hit) continue;
+      const scoped = p === 'build' && WORDS.build.filter(v => near(hit, v)).every(v => SCOPED.has(v)) && asks(t);
+      if (!scoped) out.add(p);
+    }
+  });
   if (/\bbefore (you|we) (make|start|do|change|build|touch|write)\b[^.!?]*\b(tell|show|ask|check with)\b/.test(t) || /\bjust (analy[sz]e|plan|look|read)\b/.test(t)
     || /\bplan first\b/.test(t) || /\bleave (the |my )?[\w-]+ alone\b/.test(t)) out.add('build');
   if (/\b(first|before)\b[^.!?]{0,30}\bpathfind/.test(t)) out.add('scout');
